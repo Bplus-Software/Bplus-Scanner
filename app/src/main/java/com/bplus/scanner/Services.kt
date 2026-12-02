@@ -138,20 +138,34 @@ object Updater {
         return false
     }
 
-    /** Returns the newest release (including pre-releases) that has an APK and a SHA-256, or null. */
-    fun latest(): Release? {
-        val a = JSONArray(get(API)); var best: Release? = null
-        for (i in 0 until a.length()) {
-            val r = a.getJSONObject(i)
-            if (r.optBoolean("draft")) continue
-            val v = r.getString("tag_name").trimStart('v')
-            val assets = r.getJSONArray("assets"); var apk: JSONObject? = null
-            for (k in 0 until assets.length()) { val s = assets.getJSONObject(k); if (s.getString("name").endsWith(".apk")) apk = s }
-            if (apk == null) continue
-            val body = r.optString("body", "")
-            val m = Regex("SHA-?256[^0-9a-fA-F]{0,10}([0-9a-fA-F]{64})", RegexOption.IGNORE_CASE).find(body)
-            val rel = Release(v, apk.getString("browser_download_url"), apk.optLong("size"), m?.groupValues?.get(1)?.lowercase() ?: "", body.take(300))
-            if (best == null || newer(v, best.version)) best = rel
+    private fun parse(r: JSONObject): Release? {
+        if (r.optBoolean("draft")) return null
+        val v = r.getString("tag_name").trimStart('v')
+        val assets = r.getJSONArray("assets"); var apk: JSONObject? = null
+        for (k in 0 until assets.length()) { val s = assets.getJSONObject(k); if (s.getString("name").endsWith(".apk")) apk = s }
+        if (apk == null) return null
+        val body = r.optString("body", "")
+        val m = Regex("SHA-?256[^0-9a-fA-F]{0,10}([0-9a-fA-F]{64})", RegexOption.IGNORE_CASE).find(body)
+        return Release(v, apk.getString("browser_download_url"), apk.optLong("size"), m?.groupValues?.get(1)?.lowercase() ?: "", body.take(300))
+    }
+
+    /** Returns the newest release (including pre-releases) that has an APK and a SHA-256, or null.
+     *  GitHub's release list can lag behind a new release (a 1.0.10 was missing for over 30 minutes), so the
+     *  list is not trusted alone: the next few version tags are also looked up directly. */
+    fun latest(cur: String = ""): Release? {
+        var best: Release? = null
+        fun offer(rel: Release?) { if (rel != null && (best == null || newer(rel.version, best!!.version))) best = rel }
+        try { val a = JSONArray(get(API)); for (i in 0 until a.length()) offer(parse(a.getJSONObject(i))) } catch (e: Exception) { }
+        val base = (best?.version ?: cur).ifEmpty { cur }
+        val parts = base.split('.').map { it.toIntOrNull() ?: 0 }
+        if (parts.size >= 3) {
+            val tags = ArrayList<String>()
+            for (n in 1..6) tags.add("${parts[0]}.${parts[1]}.${parts[2] + n}")
+            tags.add("${parts[0]}.${parts[1] + 1}.0"); tags.add("${parts[0] + 1}.0.0")
+            for (t in tags) try {
+                val r = JSONObject(get("https://api.github.com/repos/Bplus-Software/Bplus-Scanner/releases/tags/v$t"))
+                offer(parse(r))
+            } catch (e: Exception) { }
         }
         return best
     }

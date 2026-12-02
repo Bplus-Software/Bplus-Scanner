@@ -700,7 +700,7 @@ class MainActivity : ComponentActivity() {
         }))
         l.addView(Ui.panelRow(c, L.t("استعادة من نسخة احتياطية", "Restore from backup"), "", { pickZip.launch(arrayOf("application/zip", "application/octet-stream")) }))
         l.addView(Ui.panelRow(c, L.t("التحديث", "Update"), L.t("التحقق من تحديث جديد", "Check for a new version"), { checkUpdate() }))
-        l.addView(Ui.panelRow(c, L.t("حول", "About"), L.t("الإصدار والمطور وبرامجي", "Version, developer and my programs"), { showAbout() }))
+        l.addView(Ui.panelRow(c, L.t("حول", "About"), L.t("الإصدار والمطور", "Version and developer"), { showAbout() }))
         // advanced
         val adv = Ui.col(c); adv.visibility = View.GONE
         val toggle = Ui.panelRow(c, L.t("متقدم", "Advanced"), L.t("اضغط للإظهار", "Tap to show"), { adv.visibility = if (adv.visibility == View.GONE) View.VISIBLE else View.GONE })
@@ -730,25 +730,34 @@ class MainActivity : ComponentActivity() {
     private fun checkUpdate() {
         val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري التحقق...", "Checking...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
         thread {
-            val r = try { Updater.latest() } catch (e: Exception) { null }
             val cur = packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
+            val r = try { Updater.latest(cur) } catch (e: Exception) { null }
             ui.post {
                 dlg.dismiss()
                 if (r == null) { toast(L.t("تعذر التحقق من التحديث", "Could not check for updates")); return@post }
                 if (!Updater.newer(r.version, cur)) { toast(L.t("أنت على آخر إصدار ($cur)", "You are on the latest version ($cur)")); return@post }
                 if (r.sha256.isEmpty()) { toast(L.t("هذا الإصدار بدون بصمة تحقق، لن يتم تثبيته", "This release has no checksum, it will not be installed")); return@post }
-                AlertDialog.Builder(this).setTitle(L.t("تحديث جديد متاح", "Update available"))
-                    .setMessage("${r.version}  -  ${mb(r.size)} ${L.t("ميجا", "MB")}${if (L.ar) "" else "\n\n" + r.notes}\n\n" + L.t("بياناتك ومكتبتك تبقى كما هي.", "Your library and data stay."))
-                    .setPositiveButton(L.t("تنزيل وتثبيت", "Download and install")) { _, _ -> doUpdate(r) }
-                    .setNegativeButton(L.t("لاحقا", "Later"), null).create().also { rtlD(it) }.also { it.show() }
+                val body = Ui.col(this)
+                body.addView(Ui.tv(this, "$cur  >  ${r.version}", 22f, Th.text, true).apply { setPadding(0, Ui.dp(this@MainActivity, 4), 0, Ui.dp(this@MainActivity, 4)) })
+                body.addView(Ui.tv(this, "${mb(r.size)} ${L.t("ميجا", "MB")}", 14f, Th.muted))
+                body.addView(Ui.tv(this, L.t("بياناتك ومكتبتك تبقى كما هي.", "Your library and data stay."), 14f, Th.muted).apply { setPadding(0, Ui.dp(this@MainActivity, 6), 0, Ui.dp(this@MainActivity, 18)) })
+                var sh: android.app.Dialog? = null
+                body.addView(Sheet.primary(this, L.t("تنزيل وتثبيت", "Download and install")) { sh?.dismiss(); doUpdate(r) })
+                body.addView(Sheet.quiet(this, L.t("لاحقًا", "Later"), Th.muted) { sh?.dismiss() })
+                sh = Sheet.show(this, L.t("تحديث جديد متاح", "Update available"), body)
             }
         }
     }
 
     private fun doUpdate(r: Release) {
-        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري التنزيل 0%", "Downloading 0%")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
+        val body = Ui.col(this)
+        val pct = Ui.tv(this, "0%", 22f, Th.text, true)
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); bar.max = 100
+        bar.progressTintList = android.content.res.ColorStateList.valueOf(Th.accent)
+        body.addView(pct); body.addView(bar, Ui.lp(-1, -2, 0f, 0, this).also { it.topMargin = Ui.dp(this, 10); it.bottomMargin = Ui.dp(this, 10) })
+        val dlg = Sheet.show(this, L.t("جاري التنزيل", "Downloading"), body); dlg.setCancelable(false)
         thread {
-            val f = Updater.download(this, r) { p -> ui.post { dlg.setMessage(L.t("جاري التنزيل $p%", "Downloading $p%")) } }
+            val f = Updater.download(this, r) { p -> ui.post { pct.text = "$p%"; bar.progress = p } }
             ui.post {
                 dlg.dismiss()
                 when {
