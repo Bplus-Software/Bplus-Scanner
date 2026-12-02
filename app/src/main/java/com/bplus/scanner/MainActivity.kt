@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
         box.requestApplyInsets()
     }
 
+    private fun rtlD(d: AlertDialog) { d.window?.decorView?.layoutDirection = if (L.ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR }
     fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
     /** Shows a screen and records how to rebuild it for Back. root=true clears history. */
@@ -376,7 +377,7 @@ class MainActivity : ComponentActivity() {
             val src0 = bmp
             thread { val dq = Img.detectQuad(src0); ui.post {
                 if (bmp !== src0) return@post
-                if (dq == null) toast(L.t("ماقدرتش أحدد الورقة", "Could not find the page")) else { pts = dq; reload() }
+                if (dq == null) toast(L.t("تعذّر تحديد الورقة", "Could not find the page")) else { pts = dq; reload() }
             } }
         }, Ui.lp(0, -2, 1f, 3, c))
         bar.addView(Ui.btn(c, L.t("إعادة الالتقاط", "Retake")) { if (fromCamera) showCamera(s) else nextCrop(s) }, Ui.lp(0, -2, 1f, 3, c))
@@ -391,7 +392,7 @@ class MainActivity : ComponentActivity() {
             val dq = Img.detectQuad(first)
             ui.post {
                 if (bmp !== first) return@post
-                if (dq == null) { hintCrop.text = L.t("ماقدرتش أحدد الورقة تلقائيًا، اسحب الزوايا يدويًا", "Could not find the page edges, drag the corners to fit it"); return@post }
+                if (dq == null) { hintCrop.text = L.t("تعذّر تحديد الورقة تلقائيًا، اسحب الزوايا يدويًا", "Could not find the page edges, drag the corners to fit it"); return@post }
                 val cur = view.pts; val def = Img.defaultQuad()
                 if (cur.indices.all { Math.abs(cur[it] - def[it]) < 0.001f }) { detected = dq; pts = dq; reload() }
             }
@@ -479,11 +480,11 @@ class MainActivity : ComponentActivity() {
                     Canvas(r).drawBitmap(sig, null, RectF(r.width * 0.65f, r.height - h - r.height * 0.04f, r.width * 0.65f + w, r.height - r.height * 0.04f), Paint(Paint.FILTER_BITMAP_FLAG))
                     done()
                 }
-            }.setNegativeButton(L.t("إلغاء", "Cancel"), null).show()
+            }.setNegativeButton(L.t("إلغاء", "Cancel"), null).create().also { rtlD(it) }.also { it.show() }
     }
 
     private fun ocrNow(b: Bitmap) {
-        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري استخراج النص...", "Extracting text...")).setCancelable(false).show()
+        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري استخراج النص...", "Extracting text...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
         thread {
             val t = try { Ocr.run(this, b, prefs.useBest) } catch (e: Throwable) { "" }
             ui.post { dlg.dismiss(); showText(t) }
@@ -496,14 +497,14 @@ class MainActivity : ComponentActivity() {
         AlertDialog.Builder(this).setTitle(L.t("النص المستخرج", "Extracted text")).setView(sv)
             .setPositiveButton(L.t("نسخ", "Copy")) { _, _ ->
                 (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("ocr", t)); toast(L.t("تم النسخ", "Copied"))
-            }.setNegativeButton(L.t("إغلاق", "Close"), null).show()
+            }.setNegativeButton(L.t("إغلاق", "Close"), null).create().also { rtlD(it) }.also { it.show() }
     }
 
     private fun saveSession(s: Session) {
         val def = L.t("مستند ", "Scan ") + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
         Sheet.ask(this, L.t("اسم المستند", "Document name"), def, L.t("حفظ", "Save")) { txt ->
             val name = txt.ifBlank { "Scan" }
-            val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري الحفظ...", "Saving...")).setCancelable(false).show()
+            val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري الحفظ...", "Saving...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
             thread {
                 val outs = s.pages.map { Img.render(it, s.filter, s.shadow, s.bright, s.contrast) }
                 val d = s.target?.also { store.appendPages(it, outs) } ?: store.addDoc(name, outs)
@@ -542,7 +543,7 @@ class MainActivity : ComponentActivity() {
             im.setOnClickListener {
                 thread { val b = store.load(d, i, 1600); ui.post {
                     val v = ImageView(c); v.setImageBitmap(b)
-                    AlertDialog.Builder(c).setView(v).setPositiveButton(L.t("إغلاق", "Close"), null).show() } }
+                    AlertDialog.Builder(c).setView(v).setPositiveButton(L.t("إغلاق", "Close"), null).create().also { rtlD(it) }.also { it.show() } } }
             }
             r.addView(Ui.tv(c, L.t("صفحة ", "Page ") + (i + 1), 15f).apply { setPadding(Ui.dp(c, 10), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
             r.addView(Ui.btn(c, "^") { store.swapPages(d, i, i - 1); backStack.removeLast(); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
@@ -571,7 +572,7 @@ class MainActivity : ComponentActivity() {
 
     private fun docText(d: Doc) {
         if (d.ocr.isNotBlank()) { showText(d.ocr); return }
-        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري استخراج النص...", "Extracting text...")).setCancelable(false).show()
+        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري استخراج النص...", "Extracting text...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
         thread {
             val sb = StringBuilder()
             try { for (i in 0 until d.pages) store.load(d, i, 2200)?.let { sb.append(Ocr.run(this, it, prefs.useBest)).append("\n") } } catch (e: Throwable) { }
@@ -627,7 +628,7 @@ class MainActivity : ComponentActivity() {
         estimate()
         fun doExport(share: Boolean) {
             val tm = target.text.toString().toDoubleOrNull() ?: 0.0
-            val prog = AlertDialog.Builder(c).setMessage(L.t("جاري التجهيز...", "Preparing...")).setCancelable(false).show()
+            val prog = AlertDialog.Builder(c).setMessage(L.t("جاري التجهيز...", "Preparing...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
             thread {
                 try {
                     val dir = File(cacheDir, "exports"); dir.mkdirs(); dir.listFiles()?.forEach { it.delete() }
@@ -710,7 +711,7 @@ class MainActivity : ComponentActivity() {
             if (Ocr.bestInstalled(c)) (if (prefs.useBest) L.t("مفعّل - اضغط للإيقاف", "On - tap to turn off") else L.t("غير مفعّل - اضغط للتفعيل", "Off - tap to turn on")) else L.t("تنزيل (حوالي 22 ميجا)", "Download (about 22 MB)"), {
             if (Ocr.bestInstalled(c)) { prefs.useBest = !prefs.useBest; relook() }
             else {
-                val dlg = AlertDialog.Builder(c).setMessage(L.t("جاري التنزيل 0%", "Downloading 0%")).setCancelable(false).show()
+                val dlg = AlertDialog.Builder(c).setMessage(L.t("جاري التنزيل 0%", "Downloading 0%")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
                 thread {
                     val ok = Ocr.downloadBest(c) { p -> ui.post { dlg.setMessage(L.t("جاري التنزيل $p%", "Downloading $p%")) } }
                     ui.post { dlg.dismiss(); if (ok) { prefs.useBest = true; toast(L.t("تم التنزيل", "Downloaded")); relook() } else toast(L.t("فشل التنزيل", "Download failed")) }
@@ -727,7 +728,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkUpdate() {
-        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري التحقق...", "Checking...")).setCancelable(false).show()
+        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري التحقق...", "Checking...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
         thread {
             val r = try { Updater.latest() } catch (e: Exception) { null }
             val cur = packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
@@ -737,15 +738,15 @@ class MainActivity : ComponentActivity() {
                 if (!Updater.newer(r.version, cur)) { toast(L.t("أنت على آخر إصدار ($cur)", "You are on the latest version ($cur)")); return@post }
                 if (r.sha256.isEmpty()) { toast(L.t("هذا الإصدار بدون بصمة تحقق، لن يتم تثبيته", "This release has no checksum, it will not be installed")); return@post }
                 AlertDialog.Builder(this).setTitle(L.t("تحديث جديد متاح", "Update available"))
-                    .setMessage("${r.version}  -  ${mb(r.size)} MB\n\n${r.notes}\n\n" + L.t("بياناتك ومكتبتك تبقى كما هي.", "Your library and data stay."))
+                    .setMessage("${r.version}  -  ${mb(r.size)} ${L.t("ميجا", "MB")}${if (L.ar) "" else "\n\n" + r.notes}\n\n" + L.t("بياناتك ومكتبتك تبقى كما هي.", "Your library and data stay."))
                     .setPositiveButton(L.t("تنزيل وتثبيت", "Download and install")) { _, _ -> doUpdate(r) }
-                    .setNegativeButton(L.t("لاحقا", "Later"), null).show()
+                    .setNegativeButton(L.t("لاحقا", "Later"), null).create().also { rtlD(it) }.also { it.show() }
             }
         }
     }
 
     private fun doUpdate(r: Release) {
-        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري التنزيل 0%", "Downloading 0%")).setCancelable(false).show()
+        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري التنزيل 0%", "Downloading 0%")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
         thread {
             val f = Updater.download(this, r) { p -> ui.post { dlg.setMessage(L.t("جاري التنزيل $p%", "Downloading $p%")) } }
             ui.post {
@@ -771,24 +772,19 @@ class MainActivity : ComponentActivity() {
         l.addView(Ui.tv(c, "B+ Scanner", 20f, Th.text, true).apply { gravity = Gravity.CENTER; textAlignment = View.TEXT_ALIGNMENT_CENTER })
         l.addView(Ui.tv(c, L.t("الإصدار $ver", "Version $ver"), 13f, Th.muted).apply { textAlignment = View.TEXT_ALIGNMENT_CENTER })
         l.addView(Ui.btn(c, L.t("التحقق من تحديث", "Check for update"), true) { checkUpdate() }, Ui.lp(-1, -2, 0f, 6, c))
-        l.addView(Ui.tv(c, L.t("المطور: باسم حلمي - Bplus Software", "Developer: Basem Helmy - Bplus Software"), 14f).apply { setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 8)) })
-        l.addView(Ui.tv(c, L.t("برامجي", "My programs"), 15f, Th.muted, true))
-        val org = "https://github.com/Bplus-Software/"
-        listOf(
-            "B+ Scanner" to L.t("أندرويد", "Android") to "Bplus-Scanner",
-            "B+ Media Player" to L.t("أندرويد وويندوز", "Android and Windows") to "Bplus-media-player",
-            "B+ Downloader" to L.t("أندرويد", "Android") to "Bplus-Downloader",
-            "B+ Offline Share" to L.t("مشاركة بدون إنترنت", "Offline sharing") to "Bplus-Offline-Share",
-            "B+ CAD Tools" to L.t("أدوات أوتوكاد", "AutoCAD tools") to "Bplus-Cad-Tools",
-            "B+ Windows Tweaks" to L.t("ويندوز", "Windows") to "Bplus-windows-tweaks"
-        ).forEach { (nm, repo) -> l.addView(Ui.panelRow(c, nm.first, nm.second, { link(org + repo) })) }
+        val dev = Ui.col(c); dev.background = Ui.bg(Th.panel, 12, c); dev.setPadding(Ui.dp(c, 16), Ui.dp(c, 14), Ui.dp(c, 16), Ui.dp(c, 14))
+        dev.addView(Ui.tv(c, L.t("المطور", "Developer"), 13f, Th.muted))
+        dev.addView(Ui.tv(c, L.t("باسم حلمي (أبو عمر)", "Basem Helmy (Abu Omar)"), 18f, Th.text, true).apply { setPadding(0, Ui.dp(c, 4), 0, Ui.dp(c, 2)) })
+        dev.addView(Ui.tv(c, "Bplus Software", 14f))
+        dev.addView(Ui.tv(c, "basem.sadoun@gmail.com", 14f, Th.muted).apply { setPadding(0, Ui.dp(c, 2), 0, 0); textDirection = View.TEXT_DIRECTION_LTR })
+        l.addView(dev, Ui.lp(-1, -2, 0f, 4, c).also { it.topMargin = Ui.dp(c, 14); it.bottomMargin = Ui.dp(c, 10) })
         val contacts = Ui.row(c)
-        listOf(L.t("البريد", "Email") to "mailto:basem.sadoun@gmail.com", "Facebook" to "https://www.facebook.com/share/1Dc1WUNHUF/",
-            "YouTube" to "https://youtube.com/@basem.sadoun", "GitHub" to "https://github.com/Bplus-Software").forEach { (n, u) ->
-            contacts.addView(Ui.btn(c, n) { link(u) }.apply { textSize = 11f; setPadding(2, 0, 2, 0) }, Ui.lp(0, -2, 1f, 2, c))
+        listOf(L.t("البريد", "Email") to "mailto:basem.sadoun@gmail.com", L.t("فيسبوك", "Facebook") to "https://www.facebook.com/share/1Dc1WUNHUF/",
+            L.t("يوتيوب", "YouTube") to "https://youtube.com/@basem.sadoun", L.t("جيت هب", "GitHub") to "https://github.com/Bplus-Software").forEach { (n, u) ->
+            contacts.addView(Ui.btn(c, n) { link(u) }.apply { textSize = 13f; setPadding(Ui.dp(c, 4), 0, Ui.dp(c, 4), 0) }, Ui.lp(0, -2, 1f, 4, c))
         }
         l.addView(contacts)
-        l.addView(Ui.tv(c, "الرجاء الدعاء لوالدي (حلمي سعدون) بالرحمة والمغفرة.", 14f, Th.muted).apply { textAlignment = View.TEXT_ALIGNMENT_CENTER; setPadding(0, Ui.dp(c, 18), 0, Ui.dp(c, 18)) })
+        l.addView(Ui.tv(c, L.t("الرجاء الدعاء لوالدي (حلمي سعدون) بالرحمة والمغفرة.", "Please pray for mercy and forgiveness for my late father (Helmi Saadoun)."), 14f, Th.muted).apply { textAlignment = View.TEXT_ALIGNMENT_CENTER; setPadding(Ui.dp(c, 12), Ui.dp(c, 16), Ui.dp(c, 12), Ui.dp(c, 16)); background = Ui.bg(Th.panel, 12, c); layoutParams = Ui.lp(-1, -2, 0f, 4, c).also { it.topMargin = Ui.dp(c, 14) } })
         page
     }
 }

@@ -23,6 +23,7 @@ object Sheet {
         box.setPadding(Ui.dp(a, 20), Ui.dp(a, 18), Ui.dp(a, 20), Ui.dp(a, 22))
         if (title != null) box.addView(Ui.tv(a, title, 20f, Th.text, true), Ui.lp(-1, -2, 0f, 0, a).also { it.bottomMargin = Ui.dp(a, 10) })
         box.addView(body)
+        box.layoutDirection = if (L.ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         d.setContentView(box)
         d.window?.let { w ->
             w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
