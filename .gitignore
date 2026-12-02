@@ -3,3 +3,6 @@ build/
 local.properties
 *.jks
 *.log
+local.properties
+build/
+.gradle/

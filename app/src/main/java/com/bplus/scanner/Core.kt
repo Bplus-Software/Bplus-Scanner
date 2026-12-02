@@ -136,56 +136,10 @@ object Img {
 
     /** Returns TL,TR,BR,BL as normalized floats, or null when no page-like region is found. */
     fun detectQuad(src: Bitmap): FloatArray? {
-        val sc = 200f / maxOf(src.width, src.height)
-        val w = (src.width * sc).toInt().coerceAtLeast(16); val h = (src.height * sc).toInt().coerceAtLeast(16)
-        val sm = Bitmap.createScaledBitmap(src, w, h, true)
-        val px = IntArray(w * h); sm.getPixels(px, 0, w, 0, 0, w, h)
-        val g = IntArray(w * h) { val c = px[it]; ((c shr 16 and 255) * 30 + (c shr 8 and 255) * 59 + (c and 255) * 11) / 100 }
-        val hist = IntArray(256); g.forEach { hist[it]++ }
-        var sum = 0L; for (i in 0..255) sum += i * hist[i].toLong()
-        var wB = 0L; var sumB = 0L; var best = 0.0; var thr = 128; val total = (w * h).toLong()
-        for (t in 0..255) {
-            wB += hist[t]; if (wB == 0L) continue
-            val wF = total - wB; if (wF == 0L) break
-            sumB += t * hist[t].toLong()
-            val mB = sumB.toDouble() / wB; val mF = (sum - sumB).toDouble() / wF
-            val v = wB.toDouble() * wF * (mB - mF) * (mB - mF)
-            if (v > best) { best = v; thr = t }
-        }
-        var mask = BooleanArray(w * h) { g[it] > thr }
-        var bc = 0; var bn = 0
-        for (x in 0 until w) { bn += 2; if (mask[x]) bc++; if (mask[(h - 1) * w + x]) bc++ }
-        for (y in 0 until h) { bn += 2; if (mask[y * w]) bc++; if (mask[y * w + w - 1]) bc++ }
-        if (bc * 2 > bn) { val m0 = mask; mask = BooleanArray(w * h) { !m0[it] } }
-        val lab = IntArray(w * h); val stack = IntArray(w * h)
-        var bestLab = 0; var bestSize = 0; var cur = 0
-        for (i in 0 until w * h) {
-            if (!mask[i] || lab[i] != 0) continue
-            cur++; var sp = 0; stack[sp++] = i; lab[i] = cur; var size = 0
-            while (sp > 0) {
-                val p = stack[--sp]; size++
-                val x = p % w; val y = p / w
-                if (x > 0 && mask[p - 1] && lab[p - 1] == 0) { lab[p - 1] = cur; stack[sp++] = p - 1 }
-                if (x < w - 1 && mask[p + 1] && lab[p + 1] == 0) { lab[p + 1] = cur; stack[sp++] = p + 1 }
-                if (y > 0 && mask[p - w] && lab[p - w] == 0) { lab[p - w] = cur; stack[sp++] = p - w }
-                if (y < h - 1 && mask[p + w] && lab[p + w] == 0) { lab[p + w] = cur; stack[sp++] = p + w }
-            }
-            if (size > bestSize) { bestSize = size; bestLab = cur }
-        }
-        if (bestSize < w * h * 0.12 || bestSize > w * h * 0.97) return null
-        var tl = -1; var br = -1; var tr = -1; var bl = -1
-        var vtl = Int.MAX_VALUE; var vbr = Int.MIN_VALUE; var vtr = Int.MIN_VALUE; var vbl = Int.MAX_VALUE
-        for (i in 0 until w * h) {
-            if (lab[i] != bestLab) continue
-            val x = i % w; val y = i / w
-            if (x + y < vtl) { vtl = x + y; tl = i }
-            if (x + y > vbr) { vbr = x + y; br = i }
-            if (x - y > vtr) { vtr = x - y; tr = i }
-            if (x - y < vbl) { vbl = x - y; bl = i }
-        }
-        fun nx(i: Int) = ((i % w) + 0.5f) / w
-        fun ny(i: Int) = ((i / w) + 0.5f) / h
-        return floatArrayOf(nx(tl), ny(tl), nx(tr), ny(tr), nx(br), ny(br), nx(bl), ny(bl))
+        val sc = 480f / maxOf(src.width, src.height)
+        val b = if (sc < 1f) Bitmap.createScaledBitmap(src, (src.width * sc).toInt().coerceAtLeast(16), (src.height * sc).toInt().coerceAtLeast(16), true) else src
+        val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+        return try { Detect.quad(px, b.width, b.height) } catch (e: Throwable) { null }
     }
 
     fun defaultQuad() = floatArrayOf(0.08f, 0.08f, 0.92f, 0.08f, 0.92f, 0.92f, 0.08f, 0.92f)

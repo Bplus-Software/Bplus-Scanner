@@ -88,6 +88,19 @@ class MainActivity : ComponentActivity() {
         window.decorView.systemUiVisibility = if (Th.dark) 0 else (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or 0x10)
     }
 
+    /** targetSdk 35 draws edge to edge; pad every screen by the system bars so nothing hides under them. */
+    override fun setContentView(view: View) {
+        val box = FrameLayout(this)
+        box.addView(view, FrameLayout.LayoutParams(-1, -1))
+        box.setOnApplyWindowInsetsListener { v, ins ->
+            @Suppress("DEPRECATION")
+            v.setPadding(ins.systemWindowInsetLeft, ins.systemWindowInsetTop, ins.systemWindowInsetRight, ins.systemWindowInsetBottom)
+            ins
+        }
+        super.setContentView(box)
+        box.requestApplyInsets()
+    }
+
     fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
     /** Shows a screen and records how to rebuild it for Back. root=true clears history. */
@@ -279,14 +292,15 @@ class MainActivity : ComponentActivity() {
     private fun showCrop(s: Session, src: Bitmap, fromCamera: Boolean) {
         val c = this
         var bmp = src
-        var pts = Img.detectQuad(bmp) ?: Img.defaultQuad()
+        val detected = Img.detectQuad(bmp)
+        var pts = detected ?: Img.defaultQuad()
         backStack.add { showLibrary() }
         val page = Ui.page(c, L.t("ضبط الحواف", "Adjust edges"), null)
         val holder = FrameLayout(c)
         var view = CropView(c, bmp, pts)
         holder.addView(view)
         page.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
-        page.addView(Ui.tv(c, L.t("اسحب الزوايا لضبط الحواف", "Drag the corners to fit the page"), 13f, Th.muted))
+        page.addView(Ui.tv(c, if (detected != null) L.t("اسحب الزوايا لضبط الحواف", "Drag the corners to fit the page") else L.t("ماقدرتش أحدد الورقة تلقائيًا، اسحب الزوايا يدويًا", "Could not find the page edges, drag the corners to fit it"), 13f, Th.muted))
         val bar = Ui.row(c)
         fun reload() { holder.removeAllViews(); view = CropView(c, bmp, pts); holder.addView(view) }
         bar.addView(Ui.btn(c, L.t("تدوير", "Rotate")) {

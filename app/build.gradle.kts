@@ -4,13 +4,13 @@ plugins {
 }
 android {
     namespace = "com.bplus.scanner"
-    compileSdk = 34
+    compileSdk = 35
     defaultConfig {
         applicationId = "com.bplus.scanner"
         minSdk = 24
-        targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        targetSdk = 35
+        versionCode = 2
+        versionName = "1.0.1"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     val ks = System.getenv("BPLUS_KEYSTORE")

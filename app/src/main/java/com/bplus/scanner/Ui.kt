@@ -76,6 +76,28 @@ class CropView(c: Context, private val bmp: Bitmap, var pts: FloatArray) : View(
         cv.drawBitmap(bmp, null, RectF(l, t, l + bmp.width * s, t + bmp.height * s), ip)
         val p = Path(); p.moveTo(px(0), py(0)); for (i in 1..3) p.lineTo(px(i), py(i)); p.close(); cv.drawPath(p, lp)
         for (i in 0..3) cv.drawCircle(px(i), py(i), 22f, fp)
+        if (drag >= 0) drawLoupe(cv)
+    }
+
+    /** Magnifier shown while a corner is dragged: 3x zoom around the corner, parked in the top corner away from the finger. */
+    private fun drawLoupe(cv: Canvas) {
+        val r = 110f; val zoom = 3f
+        val x = px(drag); val y = py(drag)
+        val cx = if (x < width / 2f) width - r - 16f else r + 16f
+        val cy = r + 16f
+        val half = r / zoom / s
+        val bx = pts[drag * 2] * bmp.width; val by = pts[drag * 2 + 1] * bmp.height
+        val src = Rect((bx - half).toInt(), (by - half).toInt(), (bx + half).toInt(), (by + half).toInt())
+        val dst = RectF(cx - r, cy - r, cx + r, cy + r)
+        cv.save()
+        val clip = Path(); clip.addCircle(cx, cy, r, Path.Direction.CW); cv.clipPath(clip)
+        cv.drawColor(0xFF000000.toInt())
+        cv.drawBitmap(bmp, src, dst, ip)
+        cv.restore()
+        val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.accent; style = Paint.Style.STROKE; strokeWidth = 5f }
+        cv.drawCircle(cx, cy, r, ring)
+        val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFF3B30.toInt(); strokeWidth = 3f }
+        cv.drawLine(cx - 14f, cy, cx + 14f, cy, cross); cv.drawLine(cx, cy - 14f, cx, cy + 14f, cross)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -88,7 +110,7 @@ class CropView(c: Context, private val bmp: Bitmap, var pts: FloatArray) : View(
                 pts[drag * 2] = ((e.x - l) / (bmp.width * s)).coerceIn(0f, 1f)
                 pts[drag * 2 + 1] = ((e.y - t) / (bmp.height * s)).coerceIn(0f, 1f); invalidate()
             }
-            MotionEvent.ACTION_UP -> drag = -1
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { drag = -1; invalidate() }
         }
         return true
     }
