@@ -1,6 +1,7 @@
 package com.bplus.scanner
 
 import kotlin.math.*
+import kotlin.math.roundToInt
 
 /** Pure-Kotlin page detector: color gradients + Hough lines + rectangle scoring. No Android types, so it runs in unit tests. */
 object Detect {
@@ -66,7 +67,63 @@ object Detect {
             val r = search(mag, ang, w, h, thr, ch) ?: continue
             if (r.second > bestScore) { bestScore = r.second; best = r.first }
         }
-        return best
+        return best?.let { try { refineMargin(it, ch, w, h) } catch (e: Throwable) { it } }
+    }
+
+    /** The box often sits on the printed frame. Move each side outward through the white paper margin to the paper/cloth step. */
+    private fun refineMargin(b: FloatArray, ch: Array<FloatArray>, w: Int, h: Int): FloatArray {
+        val q = List(4) { doubleArrayOf(b[it * 2] * w - 0.5, b[it * 2 + 1] * h - 0.5) }
+        val st = interiorStats(q, ch, w, h) ?: return b
+        val paper = st.ml.toDouble()
+        val cx = q.sumOf { it[0] } / 4; val cy = q.sumOf { it[1] } / 4
+        val maxD = (0.07 * max(w, h)).toInt().coerceAtLeast(6)
+        val off = DoubleArray(4)
+        val nrm = Array(4) { DoubleArray(2) }
+        for (k in 0..3) {
+            val a = q[k]; val c = q[(k + 1) % 4]
+            val dx = c[0] - a[0]; val dy = c[1] - a[1]; val len = hypot(dx, dy); if (len < 1) return b
+            var nx = -dy / len; var ny = dx / len
+            if ((cx - a[0]) * nx + (cy - a[1]) * ny > 0) { nx = -nx; ny = -ny }
+            nrm[k][0] = nx; nrm[k][1] = ny
+            val n = 20
+            val prof = DoubleArray(maxD + 5); val cdev = DoubleArray(maxD + 5)
+            for (d in 0 until prof.size) {
+                val vs = ArrayList<Double>(); val rr = ArrayList<Double>(); val gg = ArrayList<Double>()
+                for (i in 0 until n) {
+                    val t = 0.12 + 0.76 * i / (n - 1)
+                    val xx = (a[0] + dx * t + nx * (d - 1)).roundToInt(); val yy = (a[1] + dy * t + ny * (d - 1)).roundToInt()
+                    if (xx < 1 || yy < 1 || xx >= w - 1 || yy >= h - 1) continue
+                    val j = yy * w + xx; val sm = (ch[0][j] + ch[1][j] + ch[2][j]).toDouble(); vs.add(sm); rr.add(ch[0][j] / sm); gg.add(ch[1][j] / sm)
+                }
+                prof[d] = if (vs.size < n / 2) -1.0 else vs.sorted()[vs.size / 2]
+                cdev[d] = if (vs.size < n / 2) 1.0 else hypot(rr.sorted()[rr.size / 2] - st.mr, gg.sorted()[gg.size / 2] - st.mg)
+            }
+            var bestD = 0; var bestDrop = 0.0
+            for (d in 2..maxD) {
+                if (prof[d] < 0 || prof[d + 2] < 0 || prof[d - 1] < 0) break
+                // margin so far must look like paper
+                if (prof[d] < 0.82 * paper || (d >= 3 && cdev[d - 1] > 0.014)) break
+                val drop = (prof[d - 1] + prof[d]) / 2 - (prof[d + 1] + prof[d + 2]) / 2
+                if (drop > bestDrop) { bestDrop = drop; bestD = d }
+            }
+            if (bestDrop > 0.05 * paper && bestD >= 2) off[k] = bestD.toDouble()
+        }
+        if (off.all { it == 0.0 }) return b
+        // rebuild corners from the shifted side lines
+        fun lineAt(k: Int): DoubleArray { // point + dir
+            val a = q[k]; val c = q[(k + 1) % 4]
+            return doubleArrayOf(a[0] + nrm[k][0] * off[k], a[1] + nrm[k][1] * off[k], c[0] - a[0], c[1] - a[1])
+        }
+        val out = FloatArray(8)
+        for (k in 0..3) { // corner k = side (k-1) ^ side k
+            val l1 = lineAt((k + 3) % 4); val l2 = lineAt(k)
+            val den = l1[2] * l2[3] - l1[3] * l2[2]
+            if (abs(den) < 1e-6) return b
+            val tt = ((l2[0] - l1[0]) * l2[3] - (l2[1] - l1[1]) * l2[2]) / den
+            val x = (l1[0] + tt * l1[2]).coerceIn(0.0, w - 1.0); val y = (l1[1] + tt * l1[3]).coerceIn(0.0, h - 1.0)
+            out[k * 2] = ((x + 0.5) / w).toFloat(); out[k * 2 + 1] = ((y + 0.5) / h).toFloat()
+        }
+        return out
     }
 
     private fun blur(a: FloatArray, w: Int, h: Int) {
@@ -398,4 +455,3 @@ object Detect {
         return if (q === q0) c0 else Cand(orderTlTrBrBl(q) ?: return c0, c0.pre, ids)
     }
 }
-

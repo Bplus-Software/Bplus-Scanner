@@ -174,7 +174,7 @@ object Img {
 
     private fun lift(v: Int, bg: Int): Int {
         val x = minOf(255, v * 255 / bg.coerceAtLeast(1))
-        return ((x - 70) * 255 / 145).coerceIn(0, 255)
+        return ((x - 50) * 255 / 185).coerceIn(0, 255)
     }
 
     /** Removes shadows and uneven light by dividing by a local paper-colour estimate. */
@@ -197,10 +197,29 @@ object Img {
         return out
     }
 
+    /** Light unsharp mask so thin handwriting stays readable. */
+    fun sharpen(b: Bitmap): Bitmap {
+        val w = b.width; val h = b.height
+        val a = IntArray(w * h); b.getPixels(a, 0, w, 0, 0, w, h)
+        val o = IntArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1) { o[y * w + x] = a[y * w + x]; continue }
+            val i = y * w + x; val c = a[i]; val n = a[i - w]; val s2 = a[i + w]; val e = a[i + 1]; val wv = a[i - 1]
+            var out = 0xFF shl 24
+            for (sh in intArrayOf(16, 8, 0)) {
+                val v = 2 * (c shr sh and 255) - ((n shr sh and 255) + (s2 shr sh and 255) + (e shr sh and 255) + (wv shr sh and 255)) / 4
+                out = out or (v.coerceIn(0, 255) shl sh)
+            }
+            o[i] = out
+        }
+        val r = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); r.setPixels(o, 0, w, 0, 0, w, h); return r
+    }
+
     /** filter: 0 original, 1 document, 2 black and white, 3 gray, 4 color */
     fun render(src: Bitmap, filter: Int, shadow: Boolean, bright: Float, contrast: Float): Bitmap {
         var b = src
         if (shadow || filter == 1 || filter == 2) b = flatten(b)
+        if (filter == 1) b = sharpen(b)
         if (filter == 2) {
             val w = b.width; val h = b.height; val a = IntArray(w * h); b.getPixels(a, 0, w, 0, 0, w, h)
             for (i in a.indices) {

@@ -203,7 +203,11 @@ class MainActivity : ComponentActivity() {
         val pv = PreviewView(c); pv.implementationMode = PreviewView.ImplementationMode.COMPATIBLE; pv.scaleType = PreviewView.ScaleType.FIT_CENTER
         root.addView(pv, FrameLayout.LayoutParams(-1, -1))
         val ov = QuadOverlay(c); root.addView(ov, FrameLayout.LayoutParams(-1, -1))
-        val ctl = Ui.col(c); ctl.setPadding(Ui.dp(c, 10), Ui.dp(c, 8), Ui.dp(c, 10), Ui.dp(c, 12)); ctl.setBackgroundColor(0xAA000000.toInt())
+        val hintTv = Ui.tv(c, "", 15f, 0xFFFFFFFF.toInt(), true); hintTv.gravity = Gravity.CENTER
+        hintTv.background = Ui.bg(0xCC000000.toInt(), 14, c); hintTv.setPadding(Ui.dp(c, 16), Ui.dp(c, 8), Ui.dp(c, 16), Ui.dp(c, 8)); hintTv.visibility = View.GONE
+        val hlp = FrameLayout.LayoutParams(-2, -2); hlp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; hlp.topMargin = Ui.dp(c, 70)
+        root.addView(hintTv, hlp)
+        val ctl = Ui.col(c); ctl.setPadding(Ui.dp(c, 10), Ui.dp(c, 8), Ui.dp(c, 10), Ui.dp(c, 12)); ctl.setBackgroundColor(0xFF000000.toInt())
         val modes = Ui.row(c)
         var auto = true
         val modeNames = listOf(L.t("مستند", "Document"), L.t("بطاقة هوية", "ID card"), L.t("كتاب", "Book"), L.t("إيصال", "Receipt"))
@@ -220,7 +224,7 @@ class MainActivity : ComponentActivity() {
         var camera: androidx.camera.core.Camera? = null
         val flash = Ui.btn(c, L.t("فلاش", "Flash")) { torch = !torch; camera?.cameraControl?.enableTorch(torch) }
         val gal = Ui.btn(c, L.t("معرض", "Gallery")) { stopCamera(); importGallery(s) }
-        val capture = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+        val capture = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
         var busy = false
         fun shoot() {
             if (busy) return; busy = true
@@ -235,8 +239,19 @@ class MainActivity : ComponentActivity() {
                 override fun onError(e: ImageCaptureException) { busy = false; toast(L.t("فشل الالتقاط", "Capture failed")) }
             })
         }
+        var focusing = false
+        fun focusAt(vx: Float, vy: Float, then: (() -> Unit)?) {
+            val cam = camera
+            if (cam == null || pv.width == 0) { then?.invoke(); return }
+            try {
+                val pt = pv.meteringPointFactory.createPoint(vx, vy)
+                val fut = cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE).setAutoCancelDuration(3, java.util.concurrent.TimeUnit.SECONDS).build())
+                fut.addListener({ then?.invoke() }, ContextCompat.getMainExecutor(c))
+            } catch (e: Throwable) { then?.invoke() }
+        }
+        pv.setOnTouchListener { v, e -> if (e.action == android.view.MotionEvent.ACTION_UP && !busy) { focusAt(e.x, e.y, null); v.performClick() }; true }
         val shutter = Button(c); shutter.background = Ui.bg(0xFFFFFFFF.toInt(), 40, c, Th.accent)
-        shutter.setOnClickListener { shoot() }
+        shutter.setOnClickListener { val q0 = ov.quad; if (q0 != null) focusAt(q0.filterIndexed { i, _ -> i % 2 == 0 }.average().toFloat() * ov.width, q0.filterIndexed { i, _ -> i % 2 == 1 }.average().toFloat() * ov.height) { shoot() } else shoot() }
         row.addView(gal, Ui.lp(0, -2, 1f, 3, c)); row.addView(shutter, Ui.lp(Ui.dp(c, 76), Ui.dp(c, 76), 0f, 3, c)); row.addView(flash, Ui.lp(0, -2, 1f, 3, c))
         ctl.addView(row)
         val row2 = Ui.row(c)
@@ -249,6 +264,11 @@ class MainActivity : ComponentActivity() {
         ctl.addView(row2)
         ctl.addView(counter)
         val lp = FrameLayout.LayoutParams(-1, -2); lp.gravity = Gravity.BOTTOM; root.addView(ctl, lp)
+        // keep the picture above the control bar so the page bottom is never hidden
+        ctl.addOnLayoutChangeListener { _, _, t, _, bt, _, _, _, _ ->
+            val hgt = bt - t
+            for (v in listOf<View>(pv, ov)) { val l = v.layoutParams as FrameLayout.LayoutParams; if (l.bottomMargin != hgt) { l.bottomMargin = hgt; v.layoutParams = l } }
+        }
         setContentView(root)
         counter.text = if (s.pages.isEmpty()) "" else L.t("صفحات: ${s.pages.size}", "Pages: ${s.pages.size}")
 
@@ -275,7 +295,9 @@ class MainActivity : ComponentActivity() {
                         val bw = bm.width; val bh = bm.height; val q0 = q
                         q = FloatArray(8) { i -> if (i % 2 == 0) (ox + q0[i] * bw * sc) / vw else (oy + q0[i] * bh * sc) / vh }
                     }
-                    val qq = q
+                    var area = 1f
+                    if (q != null) { var a2 = 0f; for (i in 0..3) { val j = (i + 1) % 4; a2 += q[i * 2] * q[j * 2 + 1] - q[j * 2] * q[i * 2 + 1] }; area = Math.abs(a2) / 2f }
+                    val qq = q; val small = qq != null && area < 0.34f
                     ui.post {
                         val l = last
                         if (qq != null && l != null && qq.indices.all { Math.abs(qq[it] - l[it]) < 0.02f }) stable++ else stable = 0
@@ -286,7 +308,14 @@ class MainActivity : ComponentActivity() {
                             shown = if (sh != null && qq.indices.all { Math.abs(qq[it] - sh[it]) < 0.02f }) FloatArray(8) { sh[it] * 0.5f + qq[it] * 0.5f } else qq
                         } else shown = null
                         ov.quad = shown; ov.invalidate()
-                        if (auto && stable >= 5 && !busy) { stable = 0; shoot() }
+                        if (small) { hintTv.text = L.t("قرّب الورقة", "Move closer"); hintTv.visibility = View.VISIBLE } else hintTv.visibility = View.GONE
+                        if (auto && stable >= 6 && !busy && !focusing && !small && shown != null) {
+                            stable = 0; focusing = true
+                            val sh2 = shown!!
+                            focusAt(sh2.filterIndexed { i, _ -> i % 2 == 0 }.average().toFloat() * ov.width, sh2.filterIndexed { i, _ -> i % 2 == 1 }.average().toFloat() * ov.height) {
+                                ui.postDelayed({ focusing = false; if (!busy && camProvider != null) shoot() }, 250)
+                            }
+                        }
                     }
                 } catch (e: Throwable) { } finally { img.close() }
             }
@@ -312,15 +341,16 @@ class MainActivity : ComponentActivity() {
     private fun showCrop(s: Session, src: Bitmap, fromCamera: Boolean) {
         val c = this
         var bmp = src
-        val detected = Img.detectQuad(bmp)
-        var pts = detected ?: Img.defaultQuad()
+        var detected: FloatArray? = null
+        var pts = Img.defaultQuad()
         backStack.add { showLibrary() }
         val page = Ui.page(c, L.t("ضبط الحواف", "Adjust edges"), null)
         val holder = FrameLayout(c)
         var view = CropView(c, bmp, pts)
         holder.addView(view)
         page.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
-        page.addView(Ui.tv(c, if (detected != null) L.t("اسحب الزوايا لضبط الحواف", "Drag the corners to fit the page") else L.t("ماقدرتش أحدد الورقة تلقائيًا، اسحب الزوايا يدويًا", "Could not find the page edges, drag the corners to fit it"), 13f, Th.muted))
+        val hintCrop = Ui.tv(c, L.t("اسحب الزوايا لضبط الحواف", "Drag the corners to fit the page"), 13f, Th.muted)
+        page.addView(hintCrop)
         val bar = Ui.row(c)
         fun reload() { holder.removeAllViews(); view = CropView(c, bmp, pts); holder.addView(view) }
         bar.addView(Ui.btn(c, L.t("تدوير", "Rotate")) {
@@ -339,6 +369,16 @@ class MainActivity : ComponentActivity() {
         }, Ui.lp(0, -2, 1f, 3, c))
         page.addView(bar)
         setContentView(page)
+        val first = bmp
+        thread {
+            val dq = Img.detectQuad(first)
+            ui.post {
+                if (bmp !== first) return@post
+                if (dq == null) { hintCrop.text = L.t("ماقدرتش أحدد الورقة تلقائيًا، اسحب الزوايا يدويًا", "Could not find the page edges, drag the corners to fit it"); return@post }
+                val cur = view.pts; val def = Img.defaultQuad()
+                if (cur.indices.all { Math.abs(cur[it] - def[it]) < 0.001f }) { detected = dq; pts = dq; reload() }
+            }
+        }
     }
 
     // ---------------- Edit ----------------
@@ -443,18 +483,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun saveSession(s: Session) {
-        val et = EditText(this); et.setText(L.t("مستند ", "Scan ") + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date()))
-        AlertDialog.Builder(this).setTitle(L.t("اسم المستند", "Document name")).setView(et)
-            .setPositiveButton(L.t("حفظ", "Save")) { _, _ ->
-                val name = et.text.toString().ifBlank { "Scan" }
-                val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري الحفظ...", "Saving...")).setCancelable(false).show()
-                thread {
-                    val outs = s.pages.map { Img.render(it, s.filter, s.shadow, s.bright, s.contrast) }
-                    val d = s.target?.also { store.appendPages(it, outs) } ?: store.addDoc(name, outs)
-                    ui.post { dlg.dismiss(); showDoc(d) }
-                    runOcrFor(d)
-                }
-            }.setNegativeButton(L.t("إلغاء", "Cancel"), null).show()
+        val def = L.t("مستند ", "Scan ") + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        Sheet.ask(this, L.t("اسم المستند", "Document name"), def, L.t("حفظ", "Save")) { txt ->
+            val name = txt.ifBlank { "Scan" }
+            val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري الحفظ...", "Saving...")).setCancelable(false).show()
+            thread {
+                val outs = s.pages.map { Img.render(it, s.filter, s.shadow, s.bright, s.contrast) }
+                val d = s.target?.also { store.appendPages(it, outs) } ?: store.addDoc(name, outs)
+                ui.post { dlg.dismiss(); showDoc(d) }
+                runOcrFor(d)
+            }
+        }
     }
 
     private fun runOcrFor(d: Doc) {
@@ -489,26 +528,27 @@ class MainActivity : ComponentActivity() {
                     AlertDialog.Builder(c).setView(v).setPositiveButton(L.t("إغلاق", "Close"), null).show() } }
             }
             r.addView(Ui.tv(c, L.t("صفحة ", "Page ") + (i + 1), 15f).apply { setPadding(Ui.dp(c, 10), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
-            r.addView(Ui.btn(c, "^") { store.swapPages(d, i, i - 1); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
-            r.addView(Ui.btn(c, "v") { store.swapPages(d, i, i + 1); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
-            r.addView(Ui.btn(c, "x") { store.deletePage(d, i); if (d.pages == 0) showLibrary() else showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
+            r.addView(Ui.btn(c, "^") { store.swapPages(d, i, i - 1); backStack.removeLast(); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
+            r.addView(Ui.btn(c, "v") { store.swapPages(d, i, i + 1); backStack.removeLast(); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
+            r.addView(Ui.btn(c, "x") { store.deletePage(d, i); backStack.removeLast(); if (d.pages == 0) showLibrary() else showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
             list.addView(r, Ui.lp(-1, -2, 0f, 3, c))
         }
         val b1 = Ui.row(c)
-        b1.addView(Ui.btn(c, L.t("تصدير", "Export"), true) { exportDialog(d) }, Ui.lp(0, -2, 1f, 2, c))
-        b1.addView(Ui.btn(c, L.t("النص", "Text")) { docText(d) }, Ui.lp(0, -2, 1f, 2, c))
-        b1.addView(Ui.btn(c, L.t("إضافة صفحات", "Add pages")) { startScan(Session(d)) }, Ui.lp(0, -2, 1f, 2, c))
-        val b2 = Ui.row(c)
-        b2.addView(Ui.btn(c, L.t("دمج", "Merge")) { mergeDialog(d) }, Ui.lp(0, -2, 1f, 2, c))
-        b2.addView(Ui.btn(c, L.t("إعادة تسمية", "Rename")) {
-            val et = EditText(c); et.setText(d.name)
-            AlertDialog.Builder(c).setView(et).setPositiveButton("OK") { _, _ -> d.name = et.text.toString().ifBlank { d.name }; store.update(d); showDoc(d) }.show()
-        }, Ui.lp(0, -2, 1f, 2, c))
-        b2.addView(Ui.btn(c, L.t("حذف", "Delete")) {
-            AlertDialog.Builder(c).setMessage(L.t("حذف هذا المستند؟", "Delete this document?"))
-                .setPositiveButton(L.t("حذف", "Delete")) { _, _ -> store.delete(d); showLibrary() }.setNegativeButton(L.t("إلغاء", "Cancel"), null).show()
-        }, Ui.lp(0, -2, 1f, 2, c))
-        page.addView(b1); page.addView(b2)
+        b1.addView(Ui.btn(c, L.t("تصدير", "Export"), true) { exportDialog(d) }, Ui.lp(0, Ui.dp(c, 52), 2f, 2, c))
+        b1.addView(Ui.btn(c, L.t("إضافة صفحات", "Add pages")) { startScan(Session(d)) }, Ui.lp(0, Ui.dp(c, 52), 1.3f, 2, c))
+        b1.addView(Ui.btn(c, "\u22EF") {
+            Sheet.menu(c, null, listOf(
+                Triple(L.t("النص", "Text"), Th.text) { docText(d) },
+                Triple(L.t("دمج مع مستند", "Merge"), Th.text) { mergeDialog(d) },
+                Triple(L.t("إعادة تسمية", "Rename"), Th.text) {
+                    Sheet.ask(c, L.t("إعادة تسمية", "Rename"), d.name, L.t("حفظ", "Save")) { t -> d.name = t.ifBlank { d.name }; store.update(d); showDoc(d) }
+                },
+                Triple(L.t("حذف", "Delete"), 0xFFFF8A8A.toInt()) {
+                    Sheet.confirm(c, L.t("حذف هذا المستند؟", "Delete this document?"), L.t("حذف", "Delete"), true) { store.delete(d); showLibrary() }
+                }
+            ))
+        }, Ui.lp(Ui.dp(c, 56), Ui.dp(c, 52), 0f, 2, c))
+        page.addView(b1)
         return page
     }
 
@@ -526,10 +566,8 @@ class MainActivity : ComponentActivity() {
     private fun mergeDialog(d: Doc) {
         val others = store.list().filter { it.id != d.id }
         if (others.isEmpty()) { toast(L.t("لا يوجد مستند آخر للدمج", "No other document to merge")); return }
-        AlertDialog.Builder(this).setTitle(L.t("دمج مستند في هذا المستند", "Merge a document into this one"))
-            .setItems(others.map { it.name }.toTypedArray()) { _, i ->
-                thread { store.merge(d, others[i]); ui.post { showDoc(d) } }
-            }.show()
+        Sheet.menu(this, L.t("دمج مستند في هذا المستند", "Merge a document into this one"),
+            others.map { o -> Triple(o.name, Th.text) { thread { store.merge(d, o); ui.post { showDoc(d) } } } })
     }
 
     // ---------------- Export ----------------
@@ -552,14 +590,10 @@ class MainActivity : ComponentActivity() {
     private fun exportDialog(d: Doc) {
         val c = this
         var level = prefs.level; var fmt = 0
-        val box = Ui.col(c); box.setPadding(Ui.dp(c, 16), Ui.dp(c, 8), Ui.dp(c, 16), 0)
-        val fmtG = RadioGroup(c); val lvlG = RadioGroup(c)
-        listOf(L.t("ملف مستند PDF", "PDF"), L.t("صور JPG", "JPG images"), L.t("نص", "Text")).forEachIndexed { i, n -> fmtG.addView(RadioButton(c).apply { text = n; id = 100 + i; setTextColor(0xFF000000.toInt()) }) }
-        listOf(L.t("ضغط: صغير", "Compression: small"), L.t("ضغط: متوسط", "Compression: balanced"), L.t("ضغط: أصلي (بدون)", "Original quality")).forEachIndexed { i, n -> lvlG.addView(RadioButton(c).apply { text = n; id = 200 + i; setTextColor(0xFF000000.toInt()) }) }
-        fmtG.check(100); lvlG.check(200 + level)
-        val target = EditText(c); target.hint = L.t("حجم مستهدف بالميجا (اختياري)", "Target size in MB (optional)"); target.inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
-        val est = Ui.tv(c, "", 13f, 0xFF444444.toInt())
-        box.addView(fmtG); box.addView(lvlG); box.addView(target); box.addView(est)
+        val box = Ui.col(c)
+        val target = Sheet.input(c, "", L.t("حجم مستهدف بالميجا (اختياري)", "Target size in MB (optional)")); target.inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+        target.visibility = View.GONE
+        val est = Ui.tv(c, "", 13f, Th.muted); est.setPadding(0, Ui.dp(c, 12), 0, 0)
         var gen = 0
         fun estimate() {
             val my = ++gen; est.text = L.t("جاري حساب الحجم...", "Estimating size...")
@@ -571,15 +605,9 @@ class MainActivity : ComponentActivity() {
                 ui.post { if (my == gen) est.text = if (fmt == 2) "" else L.t("الحجم المتوقع: ${mb(now)} ميجا (الأصلي ${mb(orig)})", "Estimated: ${mb(now)} MB (original ${mb(orig)})") }
             }
         }
-        fmtG.setOnCheckedChangeListener { _, id -> fmt = id - 100; estimate() }
-        lvlG.setOnCheckedChangeListener { _, id -> level = id - 200; prefs.level = level; estimate() }
         target.setOnEditorActionListener { _, _, _ -> estimate(); false }
         target.setOnFocusChangeListener { _, f -> if (!f) estimate() }
         estimate()
-        val dlg = AlertDialog.Builder(c).setTitle(L.t("تصدير", "Export")).setView(box)
-            .setPositiveButton(L.t("مشاركة", "Share"), null).setNeutralButton(L.t("حفظ في الجهاز", "Save to device"), null)
-            .setNegativeButton(L.t("إلغاء", "Cancel"), null).create()
-        dlg.show()
         fun doExport(share: Boolean) {
             val tm = target.text.toString().toDoubleOrNull() ?: 0.0
             val prog = AlertDialog.Builder(c).setMessage(L.t("جاري التجهيز...", "Preparing...")).setCancelable(false).show()
@@ -603,10 +631,19 @@ class MainActivity : ComponentActivity() {
                 } catch (e: Throwable) { ui.post { prog.dismiss(); toast(L.t("فشل التصدير", "Export failed")) } }
             }
         }
-        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { dlg.dismiss(); doExport(true) }
-        dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-            if (fmt == 1) toast(L.t("الصور تُصدّر بالمشاركة فقط", "Images export through Share only")) else { dlg.dismiss(); doExport(false) }
-        }
+        var dlg: android.app.Dialog? = null
+        box.addView(Sheet.label(c, L.t("الصيغة", "Format")))
+        box.addView(Sheet.chips(c, listOf("PDF", L.t("صور", "Images"), L.t("نص", "Text")), fmt) { fmt = it; estimate() })
+        box.addView(Sheet.label(c, L.t("الجودة", "Quality")))
+        box.addView(Sheet.chips(c, listOf(L.t("صغير", "Small"), L.t("متوسط", "Medium"), L.t("أصلي", "Original")), level) { level = it; prefs.level = it; estimate() })
+        box.addView(est)
+        box.addView(target, Ui.lp(-1, -2, 0f, 0, c).also { it.topMargin = Ui.dp(c, 8) })
+        box.addView(Sheet.primary(c, L.t("مشاركة", "Share")) { dlg?.dismiss(); doExport(true) }, Ui.lp(-1, -2, 0f, 0, c).also { it.topMargin = Ui.dp(c, 16) })
+        box.addView(Sheet.quiet(c, L.t("حفظ في الجهاز", "Save to device")) {
+            if (fmt == 1) toast(L.t("الصور تُصدّر بالمشاركة فقط", "Images export through Share only")) else { dlg?.dismiss(); doExport(false) }
+        })
+        box.addView(Sheet.quiet(c, L.t("حجم مخصص", "Custom size"), Th.muted) { target.visibility = if (target.visibility == View.GONE) View.VISIBLE else View.GONE })
+        dlg = Sheet.show(c, L.t("تصدير", "Export"), box)
     }
 
     private fun shareFiles(files: List<File>, mime: String) {
@@ -621,7 +658,7 @@ class MainActivity : ComponentActivity() {
     fun showSettings() = go { settingsView() }
 
     private fun choice(title: String, items: List<String>, cur: Int, onPick: (Int) -> Unit) {
-        AlertDialog.Builder(this).setTitle(title).setSingleChoiceItems(items.toTypedArray(), cur) { d, i -> d.dismiss(); onPick(i) }.show()
+        Sheet.menu(this, title, items.mapIndexed { i, n -> Triple((if (i == cur) "\u2713  " else "") + n, if (i == cur) Th.accent else Th.text) { onPick(i) } })
     }
 
     private fun settingsView(): View {
