@@ -285,7 +285,7 @@ class MainActivity : ComponentActivity() {
                                     shown = if (sh != null && qq.indices.all { Math.abs(qq[it] - sh[it]) < 0.08f }) FloatArray(8) { sh[it] * 0.5f + qq[it] * 0.5f } else qq
                                 } else if (++misses >= 2) shown = null
                                 ov.quad = shown; ov.invalidate()
-                                if (auto && stable >= 4 && !busy) { stable = 0; shoot() }
+                                if (auto && stable >= 5 && !busy) { stable = 0; shoot() }
                             }
                         }
                     }

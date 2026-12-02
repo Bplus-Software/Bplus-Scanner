@@ -157,6 +157,7 @@ object Detect {
         for (cd0 in cands.take(16)) {
             val cd = grow(cd0, lines, ch, mag, ang, w, h, thr)
             val hom = homogeneity(cd.q, ch, w, h)
+            if (hom < 0.8) continue
             val pm = outsidePaper(cd.q, ch, w, h)
             val score = cd.pre * hom * hom * hom * (1.0 - 0.85 * pm).pow(2)
             if (score > bs) { bs = score; best = FloatArray(8) { i -> val pt = cd.q[i / 2]; if (i % 2 == 0) ((pt[0] + 0.5) / w).toFloat() else ((pt[1] + 0.5) / h).toFloat() } }
@@ -289,7 +290,7 @@ object Detect {
     }
 
     /** Fraction of just-outside samples beside side k that look like the paper inside. */
-    private fun sidePaper(q: List<DoubleArray>, k: Int, st: Stats, ch: Array<FloatArray>, w: Int, h: Int): Double {
+    private fun sidePaper(q: List<DoubleArray>, k: Int, st: Stats, ch: Array<FloatArray>, w: Int, h: Int, loose: Boolean = false): Double {
         val cx = q.sumOf { it[0] } / 4; val cy = q.sumOf { it[1] } / 4
         val a = q[k]; val b = q[(k + 1) % 4]
         val dx = b[0] - a[0]; val dy = b[1] - a[1]; val len = hypot(dx, dy); if (len < 1) return 0.0
@@ -305,7 +306,9 @@ object Detect {
                 if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue
                 val j = yy * w + xx; val sum = ch[0][j] + ch[1][j] + ch[2][j]
                 n++
-                if (sum > 240f && hypot(ch[0][j] / sum - st.mr, ch[1][j] / sum - st.mg) < 0.013 && sum > st.ml * 0.6f && sum < st.ml * 1.4f) hit++
+                val cd = hypot(ch[0][j] / sum - st.mr, ch[1][j] / sum - st.mg)
+                if (loose) { if (sum > 120f && cd < 0.016 && sum < st.ml * 1.5f) hit++ }
+                else if (sum > 240f && cd < 0.013 && sum > st.ml * 0.6f && sum < st.ml * 1.4f) hit++
             }
             if (n > 0) { sideTot++; if (hit * 2 >= n) sidePaper++ }
         }
@@ -335,8 +338,9 @@ object Detect {
     }
 
     /** If a side of the quad has paper-colored pixels right outside it, the quad sits inside the page: move that side to a parallel edge line further out, when the paper/background step supports it. */
-    private fun grow(c0: Cand, lines: List<Ln>, ch: Array<FloatArray>, mag: FloatArray, ang: FloatArray, w: Int, h: Int, thr: Float): Cand {
+    private fun grow(c0: Cand, lines0: List<Ln>, ch: Array<FloatArray>, mag: FloatArray, ang: FloatArray, w: Int, h: Int, thr: Float): Cand {
         var cur = c0
+        val lines = ArrayList<Ln>(lines0)
         val ids = c0.ids.copyOf()
         var q = quadFromLines(ids, lines, w, h) ?: return c0
         val q0 = q
@@ -344,7 +348,7 @@ object Detect {
             val st = interiorStats(q, ch, w, h) ?: return cur
             var changed = false
             for (k in 0..3) {
-                val before = sidePaper(q, k, st, ch, w, h)
+                val before = sidePaper(q, k, st, ch, w, h, true)
                 if (before < 0.4) continue
                 val old = lines[ids[k]]
                 var bestId = -1; var bestFrac = before; var bestQ: List<DoubleArray>? = null
@@ -358,7 +362,7 @@ object Detect {
                     // must be outward: area grows
                     if (polyArea(tq) <= polyArea(q) * 1.003) continue
                     if (polyArea(tq) > polyArea(q) * 1.6) continue
-                    val frac = sidePaper(tq, k, st, ch, w, h)
+                    val frac = sidePaper(tq, k, st, ch, w, h, true)
                     val sup = support(tq[k], tq[(k + 1) % 4], mag, ang, w, h, thr)
                     if (sup < 0.45) continue
                     if (frac < bestFrac - 0.2 || (frac <= bestFrac && bestId >= 0 && polyArea(tq) < polyArea(bestQ!!))) {
@@ -370,6 +374,24 @@ object Detect {
                     val hom = homogeneity(bestQ, ch, w, h)
                     if (hom >= 0.85) { ids[k] = bestId; q = bestQ; changed = true; break }
                 }
+                // No Hough line fits: walk this side outward until the paper ends (first offset with a weak edge and non-paper just outside).
+                val cx = q.sumOf { it[0] } / 4; val cy = q.sumOf { it[1] } / 4
+                val sgn = if (old.c * cx + old.s * cy < old.rho) 1.0 else -1.0
+                val maxD = (0.2 * min(w, h)).toInt()
+                for (d in 2..maxD) {
+                    val nl = Ln(old.th, old.rho + sgn * d, 0)
+                    lines.add(nl)
+                    val trial = ids.copyOf(); trial[k] = lines.size - 1
+                    val tq = quadFromLines(trial, lines, w, h)
+                    if (tq == null) { if (d > 4) break else continue }
+                    if (polyArea(tq) > polyArea(q) * 1.6) break
+                    if (tq.any { it[0] < 3 || it[1] < 3 || it[0] > w - 4 || it[1] > h - 4 }) break
+                    if (sidePaper(tq, k, st, ch, w, h, true) < 0.4 && support(tq[k], tq[(k + 1) % 4], mag, ang, w, h, thr * 0.5f) >= 0.5) {
+                        if (homogeneity(tq, ch, w, h) >= 0.85) { ids[k] = lines.size - 1; q = tq; changed = true }
+                        break
+                    }
+                }
+                if (changed) break
             }
             if (!changed) break
         }
