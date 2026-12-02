@@ -4,7 +4,7 @@ import kotlin.math.*
 
 /** Pure-Kotlin page detector: color gradients + Hough lines + rectangle scoring. No Android types, so it runs in unit tests. */
 object Detect {
-    private class Cand(val q: List<DoubleArray>, val pre: Double)
+    private class Cand(val q: List<DoubleArray>, val pre: Double, val ids: IntArray)
     private class Ln(val th: Double, val rho: Double, val votes: Int) {
         val c = cos(th); val s = sin(th)
     }
@@ -151,12 +151,14 @@ object Detect {
             for (k in 0..3) { val cv = contrast(o[k], o[(k + 1) % 4], o[(k + 2) % 4], ch, w, h).coerceAtMost(100.0) / 100.0; cs2 += cv; cmin = min(cmin, cv) }
             val con = 0.5 * cs2 / 4 + 0.5 * cmin
             if (con < 0.15) continue
-            cands.add(Cand(cl, mean * con))
+            cands.add(Cand(cl, mean * con, intArrayOf(p[0], q[1], p[1], q[0])))
         }
         cands.sortByDescending { it.pre }
-        for (cd in cands.take(8)) {
+        for (cd0 in cands.take(16)) {
+            val cd = grow(cd0, lines, ch, mag, ang, w, h, thr)
             val hom = homogeneity(cd.q, ch, w, h)
-            val score = cd.pre * hom * hom * hom
+            val pm = outsidePaper(cd.q, ch, w, h)
+            val score = cd.pre * hom * hom * hom * (1.0 - 0.85 * pm).pow(2)
             if (score > bs) { bs = score; best = FloatArray(8) { i -> val pt = cd.q[i / 2]; if (i % 2 == 0) ((pt[0] + 0.5) / w).toFloat() else ((pt[1] + 0.5) / h).toFloat() } }
         }
         return best?.let { Pair(it, bs) }
@@ -267,6 +269,111 @@ object Detect {
             if (d < margin) return false
         }
         return true
+    }
+
+    private class Stats(val mr: Float, val mg: Float, val ml: Float)
+
+    private fun interiorStats(q: List<DoubleArray>, ch: Array<FloatArray>, w: Int, h: Int): Stats? {
+        val cx = q.sumOf { it[0] } / 4; val cy = q.sumOf { it[1] } / 4
+        val rs = ArrayList<Float>(); val gs = ArrayList<Float>(); val ls = ArrayList<Float>()
+        var x0 = w.toDouble(); var x1 = 0.0; var y0 = h.toDouble(); var y1 = 0.0
+        for (p in q) { x0 = min(x0, p[0]); x1 = max(x1, p[0]); y0 = min(y0, p[1]); y1 = max(y1, p[1]) }
+        var y = y0.toInt() + 1
+        while (y < y1.toInt()) { var x = x0.toInt() + 1
+            while (x < x1.toInt()) {
+                if (inside(q, x + 0.5, y + 0.5, cx, cy, 4.0)) { val i = y * w + x; val sum = ch[0][i] + ch[1][i] + ch[2][i]; if (sum > 240f) { rs.add(ch[0][i] / sum); gs.add(ch[1][i] / sum); ls.add(sum) } }
+                x += 3 }
+            y += 3 }
+        if (rs.size < 30) return null
+        return Stats(rs.sorted()[rs.size / 2], gs.sorted()[gs.size / 2], ls.sorted()[ls.size / 2])
+    }
+
+    /** Fraction of just-outside samples beside side k that look like the paper inside. */
+    private fun sidePaper(q: List<DoubleArray>, k: Int, st: Stats, ch: Array<FloatArray>, w: Int, h: Int): Double {
+        val cx = q.sumOf { it[0] } / 4; val cy = q.sumOf { it[1] } / 4
+        val a = q[k]; val b = q[(k + 1) % 4]
+        val dx = b[0] - a[0]; val dy = b[1] - a[1]; val len = hypot(dx, dy); if (len < 1) return 0.0
+        var nx = -dy / len; var ny = dx / len
+        if ((cx - a[0]) * nx + (cy - a[1]) * ny > 0) { nx = -nx; ny = -ny }
+        var sideTot = 0; var sidePaper = 0
+        val steps = (len / 3).toInt().coerceAtLeast(8)
+        for (i in 0 until steps) {
+            val t = 0.05 + 0.9 * i / (steps - 1)
+            var hit = 0; var n = 0
+            for (d in intArrayOf(5, 8, 11)) {
+                val xx = (a[0] + dx * t + nx * d).toInt(); val yy = (a[1] + dy * t + ny * d).toInt()
+                if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue
+                val j = yy * w + xx; val sum = ch[0][j] + ch[1][j] + ch[2][j]
+                n++
+                if (sum > 240f && hypot(ch[0][j] / sum - st.mr, ch[1][j] / sum - st.mg) < 0.013 && sum > st.ml * 0.6f && sum < st.ml * 1.4f) hit++
+            }
+            if (n > 0) { sideTot++; if (hit * 2 >= n) sidePaper++ }
+        }
+        return if (sideTot == 0) 0.0 else sidePaper.toDouble() / sideTot
+    }
+
+    private fun outsidePaper(q: List<DoubleArray>, ch: Array<FloatArray>, w: Int, h: Int): Double {
+        val st = interiorStats(q, ch, w, h) ?: return 0.0
+        var s = 0.0; for (k in 0..3) s += sidePaper(q, k, st, ch, w, h)
+        return s / 4
+    }
+
+    private fun quadFromLines(ids: IntArray, lines: List<Ln>, w: Int, h: Int): List<DoubleArray>? {
+        // ids = [a, d, b, c]: corners a^c, a^d, b^d, b^c
+        val a = lines[ids[0]]; val d = lines[ids[1]]; val b = lines[ids[2]]; val c = lines[ids[3]]
+        val pts = arrayOf(inter(a, c), inter(a, d), inter(b, d), inter(b, c))
+        if (pts.any { it == null }) return null
+        val P = pts.map { it!! }
+        val mx = 0.06 * w; val my = 0.06 * h
+        if (P.any { it[0] < -mx || it[0] > w + mx || it[1] < -my || it[1] > h + my }) return null
+        if (!convex(P)) return null
+        val cl = P.map { doubleArrayOf(it[0].coerceIn(0.0, w - 1.0), it[1].coerceIn(0.0, h - 1.0)) }
+        val area = polyArea(cl) / (w * h)
+        if (area < 0.15 || area > 0.97) return null
+        for (k in 0..3) { val u = cl[k]; val v = cl[(k + 1) % 4]; if (hypot(u[0] - v[0], u[1] - v[1]) < 0.2 * min(w, h)) return null }
+        return cl
+    }
+
+    /** If a side of the quad has paper-colored pixels right outside it, the quad sits inside the page: move that side to a parallel edge line further out, when the paper/background step supports it. */
+    private fun grow(c0: Cand, lines: List<Ln>, ch: Array<FloatArray>, mag: FloatArray, ang: FloatArray, w: Int, h: Int, thr: Float): Cand {
+        var cur = c0
+        val ids = c0.ids.copyOf()
+        var q = quadFromLines(ids, lines, w, h) ?: return c0
+        val q0 = q
+        for (iter in 0 until 3) {
+            val st = interiorStats(q, ch, w, h) ?: return cur
+            var changed = false
+            for (k in 0..3) {
+                val before = sidePaper(q, k, st, ch, w, h)
+                if (before < 0.4) continue
+                val old = lines[ids[k]]
+                var bestId = -1; var bestFrac = before; var bestQ: List<DoubleArray>? = null
+                for (li in lines.indices) {
+                    if (li == ids[k] || li in ids) continue
+                    val L = lines[li]
+                    var dth = abs(L.th - old.th); if (dth > PI) dth -= PI; dth = min(dth, PI - dth)
+                    if (dth > Math.toRadians(6.0)) continue
+                    val trial = ids.copyOf(); trial[k] = li
+                    val tq = quadFromLines(trial, lines, w, h) ?: continue
+                    // must be outward: area grows
+                    if (polyArea(tq) <= polyArea(q) * 1.003) continue
+                    if (polyArea(tq) > polyArea(q) * 1.6) continue
+                    val frac = sidePaper(tq, k, st, ch, w, h)
+                    val sup = support(tq[k], tq[(k + 1) % 4], mag, ang, w, h, thr)
+                    if (sup < 0.45) continue
+                    if (frac < bestFrac - 0.2 || (frac <= bestFrac && bestId >= 0 && polyArea(tq) < polyArea(bestQ!!))) {
+                        // prefer lower paper fraction, then the nearer one
+                        bestFrac = frac; bestId = li; bestQ = tq
+                    }
+                }
+                if (bestId >= 0 && bestQ != null && bestFrac < 0.4) {
+                    val hom = homogeneity(bestQ, ch, w, h)
+                    if (hom >= 0.85) { ids[k] = bestId; q = bestQ; changed = true; break }
+                }
+            }
+            if (!changed) break
+        }
+        return if (q === q0) c0 else Cand(orderTlTrBrBl(q) ?: return c0, c0.pre, ids)
     }
 }
 
