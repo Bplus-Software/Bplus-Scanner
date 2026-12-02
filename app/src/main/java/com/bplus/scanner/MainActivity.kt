@@ -1,0 +1,706 @@
+package com.bplus.scanner
+
+import android.Manifest
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.*
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.*
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.concurrent.thread
+
+class Session(var target: Doc? = null) {
+    val pages = mutableListOf<Bitmap>()
+    val queue = ArrayDeque<Bitmap>()
+    var filter = 1; var shadow = false; var bright = 0f; var contrast = 1f; var cur = 0
+    var batch = false
+}
+
+class MainActivity : ComponentActivity() {
+    lateinit var prefs: Prefs
+    lateinit var store: Store
+    private val ui = Handler(Looper.getMainLooper())
+    private val backStack = ArrayList<() -> Unit>()
+    private var camProvider: ProcessCameraProvider? = null
+    private var camLoop: Runnable? = null
+    private var pendingPdf: ByteArray? = null
+    private var pendingTxt: String? = null
+    private var afterPermission: (() -> Unit)? = null
+    private var afterImport: ((List<Uri>) -> Unit)? = null
+
+    private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) afterPermission?.invoke() else toast(L.t("الكاميرا مطلوبة للمسح", "Camera permission is needed to scan"))
+    }
+    private val pickImages = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { afterImport?.invoke(it) }
+    private val savePdf = registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { u ->
+        val b = pendingPdf; if (u != null && b != null) { contentResolver.openOutputStream(u)?.use { it.write(b) }; toast(L.t("تم الحفظ", "Saved")) }
+    }
+    private val saveTxt = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { u ->
+        val s = pendingTxt; if (u != null && s != null) { contentResolver.openOutputStream(u)?.use { it.write(s.toByteArray()) }; toast(L.t("تم الحفظ", "Saved")) }
+    }
+    private var afterTree: ((Uri) -> Unit)? = null
+    private val pickTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
+        if (u != null) {
+            contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            afterTree?.invoke(u)
+        }
+    }
+    private val pickZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) thread {
+            val n = Backup.restore(this, store, u)
+            ui.post { toast(if (n >= 0) L.t("تمت استعادة $n مستند", "Restored $n documents") else L.t("فشلت الاستعادة", "Restore failed")); showLibrary() }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = Prefs(this); store = Store(this)
+        applyLook()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { if (backStack.size > 1) { backStack.removeLast(); stopCamera(); backStack.last().invoke() } else finish() }
+        })
+        showLibrary()
+    }
+
+    private fun applyLook() {
+        L.mode = prefs.lang; L.resolve(this); Th.mode = prefs.theme; Th.resolve(this)
+        window.decorView.layoutDirection = if (L.ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        window.statusBarColor = Th.bg; window.navigationBarColor = Th.bg
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = if (Th.dark) 0 else (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or 0x10)
+    }
+
+    fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    /** Shows a screen and records how to rebuild it for Back. root=true clears history. */
+    private fun go(root: Boolean = false, build: () -> View) {
+        stopCamera()
+        val rebuild: () -> Unit = { setContentView(build()) }
+        if (root) backStack.clear()
+        backStack.add(rebuild); rebuild()
+    }
+
+    private fun back() { if (backStack.size > 1) { backStack.removeLast(); stopCamera(); backStack.last().invoke() } else showLibrary() }
+
+    // ---------------- Library ----------------
+    fun showLibrary() = go(true) { libraryView() }
+
+    private fun libraryView(): View {
+        val c = this
+        val page = Ui.page(c, "B+ Scanner", null)
+        val top = page.getChildAt(0) as LinearLayout
+        top.addView(Ui.btn(c, L.t("الإعدادات", "Settings")) { showSettings() })
+        val search = EditText(c); search.hint = L.t("بحث في النص والأسماء", "Search names and text")
+        search.setTextColor(Th.text); search.setHintTextColor(Th.muted); search.background = Ui.bg(Th.panel, 12, c)
+        search.setPadding(Ui.dp(c, 14), Ui.dp(c, 10), Ui.dp(c, 14), Ui.dp(c, 10)); search.isSingleLine = true
+        page.addView(search, Ui.lp(-1, -2, 0f, 4, c))
+        val scroll = ScrollView(c); val list = Ui.col(c); scroll.addView(list)
+        page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        val all = store.list()
+        fun fill(q: String) {
+            list.removeAllViews()
+            val docs = all.filter { q.isBlank() || it.name.contains(q, true) || it.ocr.contains(q, true) }
+            if (docs.isEmpty()) list.addView(Ui.tv(c, if (all.isEmpty()) L.t("لا توجد مستندات بعد. اضغط مسح.", "No documents yet. Tap Scan.") else L.t("لا نتائج", "No results"), 15f, Th.muted).apply { setPadding(0, Ui.dp(c, 30), 0, 0); gravity = Gravity.CENTER })
+            docs.chunked(2).forEach { pair ->
+                val r = Ui.row(c); r.weightSum = 2f
+                pair.forEach { d -> r.addView(docCard(d), Ui.lp(0, -2, 1f, 4, c)) }
+                if (pair.size == 1) r.addView(View(c), Ui.lp(0, 1, 1f, 4, c))
+                list.addView(r)
+            }
+        }
+        fill("")
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun afterTextChanged(s: android.text.Editable?) { fill(s.toString()) }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, d: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, d: Int) {}
+        })
+        val bar = Ui.row(c)
+        bar.addView(Ui.btn(c, L.t("استيراد من المعرض", "Import from gallery")) { importGallery(Session()) }, Ui.lp(0, -2, 1f, 3, c))
+        bar.addView(Ui.btn(c, L.t("مسح", "Scan"), true) { startScan(Session()) }, Ui.lp(0, -2, 1f, 3, c))
+        page.addView(bar)
+        return page
+    }
+
+    private fun docCard(d: Doc): View {
+        val c = this
+        val card = Ui.col(c); card.background = Ui.bg(Th.panel, 12, c); card.setPadding(Ui.dp(c, 8), Ui.dp(c, 8), Ui.dp(c, 8), Ui.dp(c, 8))
+        val img = ImageView(c); img.scaleType = ImageView.ScaleType.CENTER_CROP; img.setBackgroundColor(0xFFE8E8E0.toInt())
+        card.addView(img, LinearLayout.LayoutParams(-1, Ui.dp(c, 150)))
+        thread { val b = store.load(d, 0, 400); ui.post { img.setImageBitmap(b) } }
+        card.addView(Ui.tv(c, d.name, 14f, Th.text, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        card.addView(Ui.tv(c, "${d.pages} " + L.t("صفحة", "pages") + " - " + SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(d.time)), 11f, Th.muted))
+        card.setOnClickListener { showDoc(d) }
+        return card
+    }
+
+    // ---------------- Scan flow ----------------
+    private fun startScan(s: Session) {
+        s.filter = prefs.filter
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) showCamera(s)
+        else { afterPermission = { showCamera(s) }; permLauncher.launch(Manifest.permission.CAMERA) }
+    }
+
+    private fun importGallery(s: Session) {
+        s.filter = prefs.filter
+        afterImport = { uris ->
+            if (uris.isNotEmpty()) thread {
+                uris.forEach { u ->
+                    try {
+                        val f = File(cacheDir, "imp_${System.nanoTime()}.jpg")
+                        contentResolver.openInputStream(u)?.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
+                        Img.decode(f.absolutePath, 3000)?.let { s.queue.addLast(it) }; f.delete()
+                    } catch (e: Exception) { }
+                }
+                ui.post { nextCrop(s) }
+            }
+        }
+        pickImages.launch("image/*")
+    }
+
+    private fun nextCrop(s: Session, fromCamera: Boolean = false) {
+        val b = s.queue.removeFirstOrNull()
+        if (b == null) { if (s.pages.isEmpty()) showLibrary() else if (fromCamera && s.batch) showCamera(s) else showEdit(s); return }
+        showCrop(s, b, fromCamera)
+    }
+
+    private fun showCamera(s: Session) {
+        stopCamera()
+        val c = this
+        backStack.add { showLibrary() }
+        val root = FrameLayout(c); root.setBackgroundColor(0xFF000000.toInt())
+        val pv = PreviewView(c); pv.implementationMode = PreviewView.ImplementationMode.COMPATIBLE; pv.scaleType = PreviewView.ScaleType.FIT_CENTER
+        root.addView(pv, FrameLayout.LayoutParams(-1, -1))
+        val ov = QuadOverlay(c); root.addView(ov, FrameLayout.LayoutParams(-1, -1))
+        val ctl = Ui.col(c); ctl.setPadding(Ui.dp(c, 10), Ui.dp(c, 8), Ui.dp(c, 10), Ui.dp(c, 12)); ctl.setBackgroundColor(0xAA000000.toInt())
+        val modes = Ui.row(c)
+        var auto = true
+        val modeNames = listOf(L.t("مستند", "Document"), L.t("بطاقة هوية", "ID card"), L.t("كتاب", "Book"), L.t("إيصال", "Receipt"))
+        val modeViews = mutableListOf<TextView>()
+        modeNames.forEachIndexed { i, n ->
+            val t = Ui.tv(c, n, 14f, if (i == 0) Th.accent else 0xFFBBBBBB.toInt()); t.gravity = Gravity.CENTER; t.setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 8))
+            t.setOnClickListener { modeViews.forEachIndexed { k, v -> v.setTextColor(if (k == i) Th.accent else 0xFFBBBBBB.toInt()) }; s.filter = if (i == 1) 4 else prefs.filter }
+            modeViews.add(t); modes.addView(t, Ui.lp(0, -2, 1f, 0, c))
+        }
+        ctl.addView(modes)
+        val row = Ui.row(c)
+        val counter = Ui.tv(c, "", 12f, 0xFFFFFFFF.toInt())
+        var torch = false
+        var camera: androidx.camera.core.Camera? = null
+        val flash = Ui.btn(c, L.t("فلاش", "Flash")) { torch = !torch; camera?.cameraControl?.enableTorch(torch) }
+        val gal = Ui.btn(c, L.t("معرض", "Gallery")) { stopCamera(); importGallery(s) }
+        val capture = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+        var busy = false
+        fun shoot() {
+            if (busy) return; busy = true
+            capture.takePicture(ContextCompat.getMainExecutor(c), object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val deg = image.imageInfo.rotationDegrees
+                    var bm = image.toBitmap(); image.close()
+                    if (deg != 0) bm = Img.rotate(bm, deg)
+                    bm = Img.fit(bm, 3000)
+                    stopCamera(); s.queue.addLast(bm); nextCrop(s, true)
+                }
+                override fun onError(e: ImageCaptureException) { busy = false; toast(L.t("فشل الالتقاط", "Capture failed")) }
+            })
+        }
+        val shutter = Button(c); shutter.background = Ui.bg(0xFFFFFFFF.toInt(), 40, c, Th.accent)
+        shutter.setOnClickListener { shoot() }
+        row.addView(gal, Ui.lp(0, -2, 1f, 3, c)); row.addView(shutter, Ui.lp(Ui.dp(c, 76), Ui.dp(c, 76), 0f, 3, c)); row.addView(flash, Ui.lp(0, -2, 1f, 3, c))
+        ctl.addView(row)
+        val row2 = Ui.row(c)
+        val autoBtn = Ui.btn(c, L.t("تلقائي", "Auto")) { }
+        autoBtn.setOnClickListener { auto = !auto; autoBtn.text = if (auto) L.t("تلقائي", "Auto") else L.t("يدوي", "Manual") }
+        val batchBtn = Ui.btn(c, L.t("دفعة: لا", "Batch: off")) { }
+        batchBtn.setOnClickListener { s.batch = !s.batch; batchBtn.text = if (s.batch) L.t("دفعة: نعم", "Batch: on") else L.t("دفعة: لا", "Batch: off") }
+        val done = Ui.btn(c, L.t("تم", "Done"), true) { stopCamera(); if (s.pages.isEmpty()) showLibrary() else showEdit(s) }
+        row2.addView(autoBtn, Ui.lp(0, -2, 1f, 3, c)); row2.addView(batchBtn, Ui.lp(0, -2, 1f, 3, c)); row2.addView(done, Ui.lp(0, -2, 1f, 3, c))
+        ctl.addView(row2)
+        ctl.addView(counter)
+        val lp = FrameLayout.LayoutParams(-1, -2); lp.gravity = Gravity.BOTTOM; root.addView(ctl, lp)
+        setContentView(root)
+        counter.text = if (s.pages.isEmpty()) "" else L.t("صفحات: ${s.pages.size}", "Pages: ${s.pages.size}")
+
+        val fut = ProcessCameraProvider.getInstance(c)
+        fut.addListener({
+            val p = fut.get(); camProvider = p
+            val prev = Preview.Builder().build(); prev.setSurfaceProvider(pv.surfaceProvider)
+            p.unbindAll()
+            camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, capture)
+            var stable = 0; var last: FloatArray? = null; var working = false
+            val r = object : Runnable {
+                override fun run() {
+                    if (camProvider == null) return
+                    val bm = pv.bitmap
+                    if (bm != null && !working && !busy) {
+                        working = true
+                        thread {
+                            val q = Img.detectQuad(bm)
+                            ui.post {
+                                working = false
+                                ov.quad = q; ov.invalidate()
+                                val l = last
+                                if (q != null && l != null && q.indices.all { Math.abs(q[it] - l[it]) < 0.025f }) stable++ else stable = 0
+                                last = q
+                                if (auto && stable >= 4 && !busy) { stable = 0; shoot() }
+                            }
+                        }
+                    }
+                    ui.postDelayed(this, 400)
+                }
+            }
+            camLoop = r; ui.postDelayed(r, 800)
+        }, ContextCompat.getMainExecutor(c))
+    }
+
+    private fun stopCamera() {
+        camLoop?.let { ui.removeCallbacks(it) }; camLoop = null
+        try { camProvider?.unbindAll() } catch (e: Exception) { }
+        camProvider = null
+    }
+
+    private fun showCrop(s: Session, src: Bitmap, fromCamera: Boolean) {
+        val c = this
+        var bmp = src
+        var pts = Img.detectQuad(bmp) ?: Img.defaultQuad()
+        backStack.add { showLibrary() }
+        val page = Ui.page(c, L.t("ضبط الحواف", "Adjust edges"), null)
+        val holder = FrameLayout(c)
+        var view = CropView(c, bmp, pts)
+        holder.addView(view)
+        page.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
+        page.addView(Ui.tv(c, L.t("اسحب الزوايا لضبط الحواف", "Drag the corners to fit the page"), 13f, Th.muted))
+        val bar = Ui.row(c)
+        fun reload() { holder.removeAllViews(); view = CropView(c, bmp, pts); holder.addView(view) }
+        bar.addView(Ui.btn(c, L.t("تدوير", "Rotate")) {
+            pts = view.pts; bmp = Img.rotate(bmp, 90)
+            pts = floatArrayOf(pts[6], pts[7], pts[0], pts[1], pts[2], pts[3], pts[4], pts[5]).let { o ->
+                // rotate 90 cw: (x,y) -> (1-y, x) for every point, reordered so the order stays TL,TR,BR,BL
+                floatArrayOf(1 - o[1], o[0], 1 - o[3], o[2], 1 - o[5], o[4], 1 - o[7], o[6])
+            }
+            reload()
+        }, Ui.lp(0, -2, 1f, 3, c))
+        bar.addView(Ui.btn(c, L.t("الكل", "Full page")) { pts = Img.defaultQuad().also { it[0] = 0f; it[1] = 0f; it[2] = 1f; it[3] = 0f; it[4] = 1f; it[5] = 1f; it[6] = 0f; it[7] = 1f }; reload() }, Ui.lp(0, -2, 1f, 3, c))
+        bar.addView(Ui.btn(c, L.t("إعادة الالتقاط", "Retake")) { if (fromCamera) showCamera(s) else nextCrop(s) }, Ui.lp(0, -2, 1f, 3, c))
+        bar.addView(Ui.btn(c, L.t("تأكيد", "Confirm"), true) {
+            val q = view.pts.copyOf()
+            thread { val w = Img.warp(bmp, q); ui.post { s.pages.add(w); nextCrop(s, fromCamera) } }
+        }, Ui.lp(0, -2, 1f, 3, c))
+        page.addView(bar)
+        setContentView(page)
+    }
+
+    // ---------------- Edit ----------------
+    private fun showEdit(s: Session) {
+        val c = this
+        backStack.add { showLibrary() }
+        val page = Ui.page(c, L.t("التحسين والفلاتر", "Enhance"), null)
+        val img = EditImageView(c); img.setBackgroundColor(0xFF000000.toInt())
+        page.addView(img, LinearLayout.LayoutParams(-1, 0, 1f))
+        val info = Ui.tv(c, "", 12f, Th.muted); page.addView(info)
+        var preview: Bitmap? = null; var rawSmall: Bitmap? = null
+        var gen = 0
+        fun refresh() {
+            val my = ++gen
+            val raw = s.pages[s.cur]
+            thread {
+                val small = Img.fit(raw, 1400)
+                val out = Img.render(small, s.filter, s.shadow, s.bright, s.contrast)
+                ui.post { if (my == gen) { preview = out; rawSmall = small; img.setImageBitmap(out); info.text = "${s.cur + 1} / ${s.pages.size}" } }
+            }
+        }
+        // erase: paints white on raw page and the preview
+        val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = -1 }
+        img.onErase = { nx, ny ->
+            val raw = s.pages[s.cur]
+            if (!raw.isMutable) s.pages[s.cur] = raw.copy(Bitmap.Config.ARGB_8888, true)
+            val r = s.pages[s.cur]
+            Canvas(r).drawCircle(nx * r.width, ny * r.height, r.width * 0.025f, whitePaint)
+            preview?.let { p -> if (p.isMutable) { Canvas(p).drawCircle(nx * p.width, ny * p.height, p.width * 0.025f, whitePaint); img.invalidate() } }
+        }
+        img.onEraseEnd = { refresh() }
+        val filters = Ui.row(c)
+        val fn = listOf(L.t("أصلي", "Original"), L.t("مستند", "Document"), L.t("أبيض وأسود", "B/W"), L.t("رمادي", "Gray"), L.t("ألوان", "Color"))
+        val fv = mutableListOf<Button>()
+        fun paintFilters() = fv.forEachIndexed { i, b -> b.background = Ui.bg(if (i == s.filter) Th.accent else Th.panel, 10, c); b.setTextColor(if (i == s.filter) -1 else Th.text) }
+        fn.forEachIndexed { i, n ->
+            val b = Ui.btn(c, n) { s.filter = i; paintFilters(); refresh() }; b.textSize = 11f; b.setPadding(2, 0, 2, 0)
+            fv.add(b); filters.addView(b, Ui.lp(0, -2, 1f, 2, c))
+        }
+        paintFilters(); page.addView(filters)
+        fun seek(label: String, max: Int, init: Int, on: (Int) -> Unit): View {
+            val r = Ui.row(c); r.addView(Ui.tv(c, label, 13f, Th.muted), LinearLayout.LayoutParams(Ui.dp(c, 70), -2))
+            val sb = SeekBar(c); sb.max = max; sb.progress = init
+            sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(p0: SeekBar?, p: Int, u: Boolean) {}
+                override fun onStartTrackingTouch(p0: SeekBar?) {}
+                override fun onStopTrackingTouch(p0: SeekBar?) { on(sb.progress); refresh() }
+            })
+            r.addView(sb, LinearLayout.LayoutParams(0, -2, 1f)); return r
+        }
+        page.addView(seek(L.t("السطوع", "Brightness"), 100, 50) { s.bright = (it - 50) * 1.5f })
+        page.addView(seek(L.t("التباين", "Contrast"), 100, 50) { s.contrast = 0.6f + it / 100f * 0.9f })
+        val tools = Ui.row(c)
+        val shadowBtn = Ui.btn(c, L.t("حذف الظلال", "Shadows")) { s.shadow = !s.shadow; toast(if (s.shadow) L.t("حذف الظلال: تشغيل", "Shadow removal on") else L.t("حذف الظلال: إيقاف", "Shadow removal off")); refresh() }
+        val eraseBtn = Ui.btn(c, L.t("مسح علامات", "Erase")) { }
+        eraseBtn.setOnClickListener { img.eraseOn = !img.eraseOn; eraseBtn.background = Ui.bg(if (img.eraseOn) Th.accent else Th.panel, 12, c) }
+        val signBtn = Ui.btn(c, L.t("توقيع", "Sign")) { signDialog(s) { refresh() } }
+        val rot = Ui.btn(c, L.t("تدوير", "Rotate")) { s.pages[s.cur] = Img.rotate(s.pages[s.cur], 90); refresh() }
+        val ocrBtn = Ui.btn(c, L.t("استخراج نص", "Text")) { ocrNow(s.pages[s.cur]) }
+        listOf(shadowBtn, eraseBtn, signBtn, rot, ocrBtn).forEach { it.textSize = 11f; it.setPadding(2, 0, 2, 0); tools.addView(it, Ui.lp(0, -2, 1f, 2, c)) }
+        page.addView(tools)
+        val nav = Ui.row(c)
+        nav.addView(Ui.btn(c, "<") { if (s.cur > 0) { s.cur--; refresh() } }, Ui.lp(0, -2, 1f, 2, c))
+        nav.addView(Ui.btn(c, L.t("حذف الصفحة", "Delete page")) { if (s.pages.size > 1) { s.pages.removeAt(s.cur); s.cur = s.cur.coerceAtMost(s.pages.size - 1); refresh() } else showLibrary() }, Ui.lp(0, -2, 2f, 2, c))
+        nav.addView(Ui.btn(c, L.t("صفحة جديدة", "Add page")) { startScan(s) }, Ui.lp(0, -2, 2f, 2, c))
+        nav.addView(Ui.btn(c, ">") { if (s.cur < s.pages.size - 1) { s.cur++; refresh() } }, Ui.lp(0, -2, 1f, 2, c))
+        page.addView(nav)
+        page.addView(Ui.btn(c, L.t("حفظ في المكتبة", "Save to library"), true) { saveSession(s) }, Ui.lp(-1, -2, 0f, 3, c))
+        setContentView(page); refresh()
+    }
+
+    private fun signDialog(s: Session, done: () -> Unit) {
+        val pad = SignPad(this)
+        val box = Ui.col(this); box.addView(pad, LinearLayout.LayoutParams(-1, Ui.dp(this, 200)))
+        AlertDialog.Builder(this).setTitle(L.t("وقّع هنا", "Sign here")).setView(box)
+            .setPositiveButton(L.t("إضافة", "Add")) { _, _ ->
+                if (pad.any) {
+                    val sig = pad.bitmap(); val raw = s.pages[s.cur]
+                    val r = if (raw.isMutable) raw else raw.copy(Bitmap.Config.ARGB_8888, true).also { s.pages[s.cur] = it }
+                    val w = r.width * 0.3f; val h = w * sig.height / sig.width
+                    Canvas(r).drawBitmap(sig, null, RectF(r.width * 0.65f, r.height - h - r.height * 0.04f, r.width * 0.65f + w, r.height - r.height * 0.04f), Paint(Paint.FILTER_BITMAP_FLAG))
+                    done()
+                }
+            }.setNegativeButton(L.t("إلغاء", "Cancel"), null).show()
+    }
+
+    private fun ocrNow(b: Bitmap) {
+        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري استخراج النص...", "Extracting text...")).setCancelable(false).show()
+        thread {
+            val t = try { Ocr.run(this, b, prefs.useBest) } catch (e: Throwable) { "" }
+            ui.post { dlg.dismiss(); showText(t) }
+        }
+    }
+
+    private fun showText(t: String) {
+        val tv = Ui.tv(this, if (t.isBlank()) L.t("لم يُعثر على نص", "No text found") else t, 15f, 0xFF000000.toInt()); tv.setTextIsSelectable(true)
+        val sv = ScrollView(this); sv.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), 0); sv.addView(tv)
+        AlertDialog.Builder(this).setTitle(L.t("النص المستخرج", "Extracted text")).setView(sv)
+            .setPositiveButton(L.t("نسخ", "Copy")) { _, _ ->
+                (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("ocr", t)); toast(L.t("تم النسخ", "Copied"))
+            }.setNegativeButton(L.t("إغلاق", "Close"), null).show()
+    }
+
+    private fun saveSession(s: Session) {
+        val et = EditText(this); et.setText(L.t("مستند ", "Scan ") + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date()))
+        AlertDialog.Builder(this).setTitle(L.t("اسم المستند", "Document name")).setView(et)
+            .setPositiveButton(L.t("حفظ", "Save")) { _, _ ->
+                val name = et.text.toString().ifBlank { "Scan" }
+                val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري الحفظ...", "Saving...")).setCancelable(false).show()
+                thread {
+                    val outs = s.pages.map { Img.render(it, s.filter, s.shadow, s.bright, s.contrast) }
+                    val d = s.target?.also { store.appendPages(it, outs) } ?: store.addDoc(name, outs)
+                    ui.post { dlg.dismiss(); showDoc(d) }
+                    runOcrFor(d)
+                }
+            }.setNegativeButton(L.t("إلغاء", "Cancel"), null).show()
+    }
+
+    private fun runOcrFor(d: Doc) {
+        thread {
+            try {
+                val sb = StringBuilder()
+                for (i in 0 until d.pages) { store.load(d, i, 2200)?.let { sb.append(Ocr.run(this, it, prefs.useBest)).append("\n") } }
+                d.ocr = sb.toString().trim(); store.update(d)
+            } catch (e: Throwable) { }
+        }
+    }
+
+    // ---------------- Document ----------------
+    fun showDoc(d0: Doc) = go {
+        val d = store.list().firstOrNull { it.id == d0.id } ?: d0
+        docView(d)
+    }
+
+    private fun docView(d: Doc): View {
+        val c = this
+        val page = Ui.page(c, d.name, { showLibrary() })
+        val scroll = ScrollView(c); val list = Ui.col(c); scroll.addView(list)
+        page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        for (i in 0 until d.pages) {
+            val r = Ui.row(c); r.background = Ui.bg(Th.panel, 12, c); r.setPadding(Ui.dp(c, 8), Ui.dp(c, 8), Ui.dp(c, 8), Ui.dp(c, 8))
+            val im = ImageView(c); im.scaleType = ImageView.ScaleType.CENTER_CROP; im.setBackgroundColor(0xFFE8E8E0.toInt())
+            r.addView(im, LinearLayout.LayoutParams(Ui.dp(c, 70), Ui.dp(c, 95)))
+            thread { val b = store.load(d, i, 300); ui.post { im.setImageBitmap(b) } }
+            im.setOnClickListener {
+                thread { val b = store.load(d, i, 1600); ui.post {
+                    val v = ImageView(c); v.setImageBitmap(b)
+                    AlertDialog.Builder(c).setView(v).setPositiveButton(L.t("إغلاق", "Close"), null).show() } }
+            }
+            r.addView(Ui.tv(c, L.t("صفحة ", "Page ") + (i + 1), 15f).apply { setPadding(Ui.dp(c, 10), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
+            r.addView(Ui.btn(c, "^") { store.swapPages(d, i, i - 1); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
+            r.addView(Ui.btn(c, "v") { store.swapPages(d, i, i + 1); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
+            r.addView(Ui.btn(c, "x") { store.deletePage(d, i); if (d.pages == 0) showLibrary() else showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
+            list.addView(r, Ui.lp(-1, -2, 0f, 3, c))
+        }
+        val b1 = Ui.row(c)
+        b1.addView(Ui.btn(c, L.t("تصدير", "Export"), true) { exportDialog(d) }, Ui.lp(0, -2, 1f, 2, c))
+        b1.addView(Ui.btn(c, L.t("النص", "Text")) { docText(d) }, Ui.lp(0, -2, 1f, 2, c))
+        b1.addView(Ui.btn(c, L.t("إضافة صفحات", "Add pages")) { startScan(Session(d)) }, Ui.lp(0, -2, 1f, 2, c))
+        val b2 = Ui.row(c)
+        b2.addView(Ui.btn(c, L.t("دمج", "Merge")) { mergeDialog(d) }, Ui.lp(0, -2, 1f, 2, c))
+        b2.addView(Ui.btn(c, L.t("إعادة تسمية", "Rename")) {
+            val et = EditText(c); et.setText(d.name)
+            AlertDialog.Builder(c).setView(et).setPositiveButton("OK") { _, _ -> d.name = et.text.toString().ifBlank { d.name }; store.update(d); showDoc(d) }.show()
+        }, Ui.lp(0, -2, 1f, 2, c))
+        b2.addView(Ui.btn(c, L.t("حذف", "Delete")) {
+            AlertDialog.Builder(c).setMessage(L.t("حذف هذا المستند؟", "Delete this document?"))
+                .setPositiveButton(L.t("حذف", "Delete")) { _, _ -> store.delete(d); showLibrary() }.setNegativeButton(L.t("إلغاء", "Cancel"), null).show()
+        }, Ui.lp(0, -2, 1f, 2, c))
+        page.addView(b1); page.addView(b2)
+        return page
+    }
+
+    private fun docText(d: Doc) {
+        if (d.ocr.isNotBlank()) { showText(d.ocr); return }
+        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري استخراج النص...", "Extracting text...")).setCancelable(false).show()
+        thread {
+            val sb = StringBuilder()
+            try { for (i in 0 until d.pages) store.load(d, i, 2200)?.let { sb.append(Ocr.run(this, it, prefs.useBest)).append("\n") } } catch (e: Throwable) { }
+            d.ocr = sb.toString().trim(); store.update(d)
+            ui.post { dlg.dismiss(); showText(d.ocr) }
+        }
+    }
+
+    private fun mergeDialog(d: Doc) {
+        val others = store.list().filter { it.id != d.id }
+        if (others.isEmpty()) { toast(L.t("لا يوجد مستند آخر للدمج", "No other document to merge")); return }
+        AlertDialog.Builder(this).setTitle(L.t("دمج مستند في هذا المستند", "Merge a document into this one"))
+            .setItems(others.map { it.name }.toTypedArray()) { _, i ->
+                thread { store.merge(d, others[i]); ui.post { showDoc(d) } }
+            }.show()
+    }
+
+    // ---------------- Export ----------------
+    private fun pageBytes(d: Doc, i: Int, level: Int): ByteArray {
+        if (level == 2) return store.pageFile(d.id, i).readBytes()
+        val b = store.load(d, i, 2400) ?: return ByteArray(0)
+        return Export.levelBytes(b, level)
+    }
+
+    private fun exportBytes(d: Doc, level: Int, targetMb: Double): List<ByteArray> {
+        if (targetMb > 0) {
+            val pages = (0 until d.pages).mapNotNull { store.load(d, it, 2000) }
+            return Export.targetBytes(pages, (targetMb * 1_048_576).toLong())
+        }
+        return (0 until d.pages).map { pageBytes(d, it, level) }
+    }
+
+    private fun mb(n: Long) = String.format(Locale.US, "%.2f", n / 1048576.0)
+
+    private fun exportDialog(d: Doc) {
+        val c = this
+        var level = prefs.level; var fmt = 0
+        val box = Ui.col(c); box.setPadding(Ui.dp(c, 16), Ui.dp(c, 8), Ui.dp(c, 16), 0)
+        val fmtG = RadioGroup(c); val lvlG = RadioGroup(c)
+        listOf(L.t("ملف مستند PDF", "PDF"), L.t("صور JPG", "JPG images"), L.t("نص", "Text")).forEachIndexed { i, n -> fmtG.addView(RadioButton(c).apply { text = n; id = 100 + i; setTextColor(0xFF000000.toInt()) }) }
+        listOf(L.t("ضغط: صغير", "Compression: small"), L.t("ضغط: متوسط", "Compression: balanced"), L.t("ضغط: أصلي (بدون)", "Original quality")).forEachIndexed { i, n -> lvlG.addView(RadioButton(c).apply { text = n; id = 200 + i; setTextColor(0xFF000000.toInt()) }) }
+        fmtG.check(100); lvlG.check(200 + level)
+        val target = EditText(c); target.hint = L.t("حجم مستهدف بالميجا (اختياري)", "Target size in MB (optional)"); target.inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+        val est = Ui.tv(c, "", 13f, 0xFF444444.toInt())
+        box.addView(fmtG); box.addView(lvlG); box.addView(target); box.addView(est)
+        var gen = 0
+        fun estimate() {
+            val my = ++gen; est.text = L.t("جاري حساب الحجم...", "Estimating size...")
+            thread {
+                val tm = target.text.toString().toDoubleOrNull() ?: 0.0
+                val bytes = try { exportBytes(d, level, tm) } catch (e: Throwable) { emptyList() }
+                val orig = (0 until d.pages).sumOf { store.pageFile(d.id, it).length() }
+                val now = bytes.sumOf { it.size.toLong() }
+                ui.post { if (my == gen) est.text = if (fmt == 2) "" else L.t("الحجم المتوقع: ${mb(now)} ميجا (الأصلي ${mb(orig)})", "Estimated: ${mb(now)} MB (original ${mb(orig)})") }
+            }
+        }
+        fmtG.setOnCheckedChangeListener { _, id -> fmt = id - 100; estimate() }
+        lvlG.setOnCheckedChangeListener { _, id -> level = id - 200; prefs.level = level; estimate() }
+        target.setOnEditorActionListener { _, _, _ -> estimate(); false }
+        target.setOnFocusChangeListener { _, f -> if (!f) estimate() }
+        estimate()
+        val dlg = AlertDialog.Builder(c).setTitle(L.t("تصدير", "Export")).setView(box)
+            .setPositiveButton(L.t("مشاركة", "Share"), null).setNeutralButton(L.t("حفظ في الجهاز", "Save to device"), null)
+            .setNegativeButton(L.t("إلغاء", "Cancel"), null).create()
+        dlg.show()
+        fun doExport(share: Boolean) {
+            val tm = target.text.toString().toDoubleOrNull() ?: 0.0
+            val prog = AlertDialog.Builder(c).setMessage(L.t("جاري التجهيز...", "Preparing...")).setCancelable(false).show()
+            thread {
+                try {
+                    val dir = File(cacheDir, "exports"); dir.mkdirs(); dir.listFiles()?.forEach { it.delete() }
+                    val safe = d.name.replace(Regex("[^\\p{L}\\p{N} _-]"), "_")
+                    if (fmt == 0) {
+                        val out = ByteArrayOutputStream(); Export.writePdf(out, exportBytes(d, level, tm), prefs.pageSize)
+                        val bytes = out.toByteArray()
+                        ui.post { prog.dismiss(); if (share) shareFiles(listOf(File(dir, "$safe.pdf").also { it.writeBytes(bytes) }), "application/pdf") else { pendingPdf = bytes; savePdf.launch("$safe.pdf") } }
+                    } else if (fmt == 1) {
+                        val bs = exportBytes(d, level, tm)
+                        val files = bs.mapIndexed { i, b -> File(dir, "$safe-${i + 1}.jpg").also { it.writeBytes(b) } }
+                        ui.post { prog.dismiss(); shareFiles(files, "image/jpeg") }
+                    } else {
+                        var t = d.ocr
+                        if (t.isBlank()) { val sb = StringBuilder(); for (i in 0 until d.pages) store.load(d, i, 2200)?.let { sb.append(Ocr.run(c, it, prefs.useBest)).append("\n") }; t = sb.toString().trim(); d.ocr = t; store.update(d) }
+                        ui.post { prog.dismiss(); if (share) shareFiles(listOf(File(dir, "$safe.txt").also { it.writeText(t) }), "text/plain") else { pendingTxt = t; saveTxt.launch("$safe.txt") } }
+                    }
+                } catch (e: Throwable) { ui.post { prog.dismiss(); toast(L.t("فشل التصدير", "Export failed")) } }
+            }
+        }
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { dlg.dismiss(); doExport(true) }
+        dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            if (fmt == 1) toast(L.t("الصور تُصدّر بالمشاركة فقط", "Images export through Share only")) else { dlg.dismiss(); doExport(false) }
+        }
+    }
+
+    private fun shareFiles(files: List<File>, mime: String) {
+        val uris = ArrayList(files.map { FileProvider.getUriForFile(this, "com.bplus.scanner.files", it) })
+        val i = if (uris.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
+        else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        i.type = mime; i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(Intent.createChooser(i, L.t("مشاركة", "Share")))
+    }
+
+    // ---------------- Settings ----------------
+    fun showSettings() = go { settingsView() }
+
+    private fun choice(title: String, items: List<String>, cur: Int, onPick: (Int) -> Unit) {
+        AlertDialog.Builder(this).setTitle(title).setSingleChoiceItems(items.toTypedArray(), cur) { d, i -> d.dismiss(); onPick(i) }.show()
+    }
+
+    private fun settingsView(): View {
+        val c = this
+        val page = Ui.page(c, L.t("الإعدادات", "Settings"), { back() })
+        val sv = ScrollView(c); val l = Ui.col(c); sv.addView(l); page.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+        fun relook() { applyLook(); backStack.removeLast(); showSettings() }
+        l.addView(Ui.panelRow(c, L.t("اللغة", "Language"), listOf(L.t("لغة الجهاز", "Device language"), "العربية", "English")[prefs.lang], {
+            choice(L.t("اللغة", "Language"), listOf(L.t("لغة الجهاز", "Device language"), "العربية", "English"), prefs.lang) { prefs.lang = it; relook() }
+        }))
+        l.addView(Ui.panelRow(c, L.t("المظهر", "Theme"), listOf(L.t("مظهر الجهاز", "Device"), L.t("فاتح", "Light"), L.t("داكن", "Dark"))[prefs.theme], {
+            choice(L.t("المظهر", "Theme"), listOf(L.t("مظهر الجهاز", "Device"), L.t("فاتح", "Light"), L.t("داكن", "Dark")), prefs.theme) { prefs.theme = it; relook() }
+        }))
+        val folder = if (prefs.backupUri.isBlank()) L.t("لم يتم اختيار مجلد", "No folder chosen") else Uri.parse(prefs.backupUri).lastPathSegment ?: ""
+        l.addView(Ui.panelRow(c, L.t("مجلد النسخ الاحتياطي", "Backup folder"), folder + L.t("  (اختر مجلدا، مثلا داخل درايف)", "  (pick a folder, e.g. inside Drive)"), {
+            afterTree = { u -> prefs.backupUri = u.toString(); relook() }; pickTree.launch(null)
+        }))
+        l.addView(Ui.panelRow(c, L.t("نسخ احتياطي الآن", "Back up now"), "", {
+            if (prefs.backupUri.isBlank()) toast(L.t("اختر مجلد النسخ الاحتياطي أولا", "Choose a backup folder first"))
+            else { toast(L.t("جاري النسخ...", "Backing up...")); thread { val ok = Backup.backupTo(this, store, Uri.parse(prefs.backupUri)); ui.post { toast(if (ok) L.t("تم النسخ الاحتياطي", "Backup done") else L.t("فشل النسخ الاحتياطي", "Backup failed")) } } }
+        }))
+        l.addView(Ui.panelRow(c, L.t("استعادة من نسخة احتياطية", "Restore from backup"), "", { pickZip.launch(arrayOf("application/zip", "application/octet-stream")) }))
+        l.addView(Ui.panelRow(c, L.t("التحديث", "Update"), L.t("التحقق من تحديث جديد", "Check for a new version"), { checkUpdate() }))
+        l.addView(Ui.panelRow(c, L.t("حول", "About"), L.t("الإصدار والمطور وبرامجي", "Version, developer and my programs"), { showAbout() }))
+        // advanced
+        val adv = Ui.col(c); adv.visibility = View.GONE
+        val toggle = Ui.panelRow(c, L.t("متقدم", "Advanced"), L.t("اضغط للإظهار", "Tap to show"), { adv.visibility = if (adv.visibility == View.GONE) View.VISIBLE else View.GONE })
+        l.addView(toggle); l.addView(adv)
+        val ocrState = if (Ocr.bestInstalled(c)) L.t("النموذج الأدق منزّل", "Best model installed") else L.t("مضمّن: النموذج السريع", "Bundled: fast model")
+        adv.addView(Ui.panelRow(c, L.t("التعرف على النص العربي", "Arabic text recognition"), ocrState, null))
+        adv.addView(Ui.panelRow(c, L.t("نموذج أدق للعربي", "More accurate Arabic model"),
+            if (Ocr.bestInstalled(c)) (if (prefs.useBest) L.t("مفعّل - اضغط للإيقاف", "On - tap to turn off") else L.t("غير مفعّل - اضغط للتفعيل", "Off - tap to turn on")) else L.t("تنزيل (حوالي 22 ميجا)", "Download (about 22 MB)"), {
+            if (Ocr.bestInstalled(c)) { prefs.useBest = !prefs.useBest; relook() }
+            else {
+                val dlg = AlertDialog.Builder(c).setMessage(L.t("جاري التنزيل 0%", "Downloading 0%")).setCancelable(false).show()
+                thread {
+                    val ok = Ocr.downloadBest(c) { p -> ui.post { dlg.setMessage(L.t("جاري التنزيل $p%", "Downloading $p%")) } }
+                    ui.post { dlg.dismiss(); if (ok) { prefs.useBest = true; toast(L.t("تم التنزيل", "Downloaded")); relook() } else toast(L.t("فشل التنزيل", "Download failed")) }
+                }
+            }
+        }))
+        val lv = listOf(L.t("صغير", "Small"), L.t("متوسط", "Balanced"), L.t("أصلي", "Original"))
+        adv.addView(Ui.panelRow(c, L.t("الضغط الافتراضي", "Default compression"), lv[prefs.level], { choice(L.t("الضغط الافتراضي", "Default compression"), lv, prefs.level) { prefs.level = it; relook() } }))
+        val ps = listOf(L.t("ورقة قياسية", "Standard page (A4)"), L.t("حسب الصورة", "Fit to image"))
+        adv.addView(Ui.panelRow(c, L.t("حجم صفحة الملف", "PDF page size"), ps[prefs.pageSize], { choice(L.t("حجم الصفحة", "Page size"), ps, prefs.pageSize) { prefs.pageSize = it; relook() } }))
+        val fl = listOf(L.t("أصلي", "Original"), L.t("مستند", "Document"), L.t("أبيض وأسود", "B/W"), L.t("رمادي", "Gray"), L.t("ألوان", "Color"))
+        adv.addView(Ui.panelRow(c, L.t("الفلتر الافتراضي", "Default filter"), fl[prefs.filter], { choice(L.t("الفلتر الافتراضي", "Default filter"), fl, prefs.filter) { prefs.filter = it; relook() } }))
+        return page
+    }
+
+    private fun checkUpdate() {
+        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري التحقق...", "Checking...")).setCancelable(false).show()
+        thread {
+            val r = try { Updater.latest() } catch (e: Exception) { null }
+            val cur = packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
+            ui.post {
+                dlg.dismiss()
+                if (r == null) { toast(L.t("تعذر التحقق من التحديث", "Could not check for updates")); return@post }
+                if (!Updater.newer(r.version, cur)) { toast(L.t("أنت على آخر إصدار ($cur)", "You are on the latest version ($cur)")); return@post }
+                if (r.sha256.isEmpty()) { toast(L.t("هذا الإصدار بدون بصمة تحقق، لن يتم تثبيته", "This release has no checksum, it will not be installed")); return@post }
+                AlertDialog.Builder(this).setTitle(L.t("تحديث جديد متاح", "Update available"))
+                    .setMessage("${r.version}  -  ${mb(r.size)} MB\n\n${r.notes}\n\n" + L.t("بياناتك ومكتبتك تبقى كما هي.", "Your library and data stay."))
+                    .setPositiveButton(L.t("تنزيل وتثبيت", "Download and install")) { _, _ -> doUpdate(r) }
+                    .setNegativeButton(L.t("لاحقا", "Later"), null).show()
+            }
+        }
+    }
+
+    private fun doUpdate(r: Release) {
+        val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري التنزيل 0%", "Downloading 0%")).setCancelable(false).show()
+        thread {
+            val f = Updater.download(this, r) { p -> ui.post { dlg.setMessage(L.t("جاري التنزيل $p%", "Downloading $p%")) } }
+            ui.post {
+                dlg.dismiss()
+                when {
+                    f == null -> toast(L.t("فشل التنزيل أو التحقق من البصمة", "Download or checksum check failed"))
+                    !Updater.sameSigner(this, f) -> { f.delete(); toast(L.t("توقيع الملف لا يطابق التطبيق، تم الإلغاء", "Signature does not match this app, cancelled")) }
+                    else -> if (!Updater.install(this, f)) toast(L.t("اسمح بالتثبيت من هذا التطبيق ثم أعد المحاولة", "Allow installs from this app, then try again"))
+                }
+            }
+        }
+    }
+
+    // ---------------- About ----------------
+    private fun link(u: String) { try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) } catch (e: Exception) { } }
+
+    private fun showAbout() = go {
+        val c = this
+        val ver = packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        val page = Ui.page(c, L.t("حول", "About"), { back() })
+        val sv = ScrollView(c); val l = Ui.col(c); sv.addView(l); page.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+        val ic = ImageView(c); ic.setImageResource(R.mipmap.ic_launcher); l.addView(ic, LinearLayout.LayoutParams(Ui.dp(c, 84), Ui.dp(c, 84)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = Ui.dp(c, 10) })
+        l.addView(Ui.tv(c, "B+ Scanner", 20f, Th.text, true).apply { gravity = Gravity.CENTER; textAlignment = View.TEXT_ALIGNMENT_CENTER })
+        l.addView(Ui.tv(c, L.t("الإصدار $ver", "Version $ver"), 13f, Th.muted).apply { textAlignment = View.TEXT_ALIGNMENT_CENTER })
+        l.addView(Ui.btn(c, L.t("التحقق من تحديث", "Check for update"), true) { checkUpdate() }, Ui.lp(-1, -2, 0f, 6, c))
+        l.addView(Ui.tv(c, L.t("المطور: باسم حلمي - Bplus Software", "Developer: Basem Helmy - Bplus Software"), 14f).apply { setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 8)) })
+        l.addView(Ui.tv(c, L.t("برامجي", "My programs"), 15f, Th.muted, true))
+        val org = "https://github.com/Bplus-Software/"
+        listOf(
+            "B+ Scanner" to L.t("أندرويد", "Android") to "Bplus-Scanner",
+            "B+ Media Player" to L.t("أندرويد وويندوز", "Android and Windows") to "Bplus-media-player",
+            "B+ Downloader" to L.t("أندرويد", "Android") to "Bplus-Downloader",
+            "B+ Offline Share" to L.t("مشاركة بدون إنترنت", "Offline sharing") to "Bplus-Offline-Share",
+            "B+ CAD Tools" to L.t("أدوات أوتوكاد", "AutoCAD tools") to "Bplus-Cad-Tools",
+            "B+ Windows Tweaks" to L.t("ويندوز", "Windows") to "Bplus-windows-tweaks"
+        ).forEach { (nm, repo) -> l.addView(Ui.panelRow(c, nm.first, nm.second, { link(org + repo) })) }
+        val contacts = Ui.row(c)
+        listOf(L.t("البريد", "Email") to "mailto:basem.sadoun@gmail.com", "Facebook" to "https://www.facebook.com/share/1Dc1WUNHUF/",
+            "YouTube" to "https://youtube.com/@basem.sadoun", "GitHub" to "https://github.com/Bplus-Software").forEach { (n, u) ->
+            contacts.addView(Ui.btn(c, n) { link(u) }.apply { textSize = 11f; setPadding(2, 0, 2, 0) }, Ui.lp(0, -2, 1f, 2, c))
+        }
+        l.addView(contacts)
+        l.addView(Ui.tv(c, "الرجاء الدعاء لوالدي (حلمي سعدون) بالرحمة والمغفرة.", 14f, Th.muted).apply { textAlignment = View.TEXT_ALIGNMENT_CENTER; setPadding(0, Ui.dp(c, 18), 0, Ui.dp(c, 18)) })
+        page
+    }
+}
