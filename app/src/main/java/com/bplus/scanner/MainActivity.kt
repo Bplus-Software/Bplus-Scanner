@@ -257,21 +257,34 @@ class MainActivity : ComponentActivity() {
             val prev = Preview.Builder().build(); prev.setSurfaceProvider(pv.surfaceProvider)
             p.unbindAll()
             camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, capture)
-            var stable = 0; var last: FloatArray? = null; var working = false
+            var stable = 0; var last: FloatArray? = null; var shown: FloatArray? = null; var misses = 0; var working = false
             val r = object : Runnable {
                 override fun run() {
                     if (camProvider == null) return
                     val bm = pv.bitmap
                     if (bm != null && !working && !busy) {
                         working = true
+                        val vw = pv.width.toFloat(); val vh = pv.height.toFloat()
                         thread {
-                            val q = Img.detectQuad(bm)
+                            var q = Img.detectQuad(bm)
+                            // If the bitmap holds only the picture (no bars), map it into the letterboxed picture rect of the view.
+                            if (q != null && vw > 0 && vh > 0 && Math.abs(bm.width / bm.height.toFloat() - vw / vh) > 0.02f) {
+                                val sc = minOf(vw / bm.width, vh / bm.height)
+                                val ox = (vw - bm.width * sc) / 2; val oy = (vh - bm.height * sc) / 2
+                                q = FloatArray(8) { i -> if (i % 2 == 0) (ox + q!![i] * bm.width * sc) / vw else (oy + q!![i] * bm.height * sc) / vh }
+                            }
+                            val qq = q
                             ui.post {
                                 working = false
-                                ov.quad = q; ov.invalidate()
                                 val l = last
-                                if (q != null && l != null && q.indices.all { Math.abs(q[it] - l[it]) < 0.025f }) stable++ else stable = 0
-                                last = q
+                                if (qq != null && l != null && qq.indices.all { Math.abs(qq[it] - l[it]) < 0.02f }) stable++ else stable = 0
+                                last = qq
+                                if (qq != null) {
+                                    misses = 0
+                                    val sh = shown
+                                    shown = if (sh != null && qq.indices.all { Math.abs(qq[it] - sh[it]) < 0.08f }) FloatArray(8) { sh[it] * 0.5f + qq[it] * 0.5f } else qq
+                                } else if (++misses >= 2) shown = null
+                                ov.quad = shown; ov.invalidate()
                                 if (auto && stable >= 4 && !busy) { stable = 0; shoot() }
                             }
                         }

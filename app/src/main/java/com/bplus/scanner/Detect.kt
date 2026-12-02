@@ -4,8 +4,29 @@ import kotlin.math.*
 
 /** Pure-Kotlin page detector: color gradients + Hough lines + rectangle scoring. No Android types, so it runs in unit tests. */
 object Detect {
+    private class Cand(val q: List<DoubleArray>, val pre: Double)
     private class Ln(val th: Double, val rho: Double, val votes: Int) {
         val c = cos(th); val s = sin(th)
+    }
+
+    private fun dark(px: IntArray, i: Int): Boolean { val c = px[i]; return ((c shr 16 and 255) + (c shr 8 and 255) + (c and 255)) < 36 }
+
+    /** Live preview frames come with black letterbox bars (and HUD pixels); find the picture area, detect inside it, map back to full-frame coordinates. */
+    fun quadLetterboxed(px: IntArray, w: Int, h: Int): FloatArray? {
+        fun rowDark(y: Int): Boolean { var d = 0; var n = 0; var x = 0; while (x < w) { if (dark(px, y * w + x)) d++; n++; x += 3 }; return d * 100 >= n * 96 }
+        fun colDark(x: Int): Boolean { var d = 0; var n = 0; var y = 0; while (y < h) { if (dark(px, y * w + x)) d++; n++; y += 3 }; return d * 100 >= n * 96 }
+        var t = 0; while (t < h / 2 && rowDark(t)) t++
+        var b = h; while (b > h / 2 && rowDark(b - 1)) b--
+        var l = 0; while (l < w / 2 && colDark(l)) l++
+        var r = w; while (r > w / 2 && colDark(r - 1)) r--
+        if (t < h / 50) t = 0; if (h - b < h / 50) b = h; if (l < w / 50) l = 0; if (w - r < w / 50) r = w
+        val cw = r - l; val ch = b - t
+        if (cw < 32 || ch < 32) return null
+        if (cw == w && ch == h) return quad(px, w, h)
+        val sub = IntArray(cw * ch)
+        for (y in 0 until ch) System.arraycopy(px, (t + y) * w + l, sub, y * cw, cw)
+        val q = quad(sub, cw, ch) ?: return null
+        return FloatArray(8) { i -> if (i % 2 == 0) (l + q[i] * cw) / w else (t + q[i] * ch) / h }
     }
 
     /** px = ARGB pixels (sw x sh). Returns TL,TR,BR,BL normalized (x,y pairs) or null when no page-like quad passes the checks. */
@@ -96,6 +117,7 @@ object Detect {
             if (sep >= minSep) pairs.add(intArrayOf(i, j))
         }
         var best: FloatArray? = null; var bs = 0.0
+        val cands = ArrayList<Cand>()
         for (pi in pairs.indices) for (pj in pi + 1 until pairs.size) {
             val p = pairs[pi]; val q = pairs[pj]
             if (p[0] == q[0] || p[0] == q[1] || p[1] == q[0] || p[1] == q[1]) continue
@@ -129,8 +151,13 @@ object Detect {
             for (k in 0..3) { val cv = contrast(o[k], o[(k + 1) % 4], o[(k + 2) % 4], ch, w, h).coerceAtMost(100.0) / 100.0; cs2 += cv; cmin = min(cmin, cv) }
             val con = 0.5 * cs2 / 4 + 0.5 * cmin
             if (con < 0.15) continue
-            val score = mean * con * area.pow(0.0)
-            if (score > bs) { bs = score; best = FloatArray(8) { i -> val pt = cl[i / 2]; if (i % 2 == 0) ((pt[0] + 0.5) / w).toFloat() else ((pt[1] + 0.5) / h).toFloat() } }
+            cands.add(Cand(cl, mean * con))
+        }
+        cands.sortByDescending { it.pre }
+        for (cd in cands.take(8)) {
+            val hom = homogeneity(cd.q, ch, w, h)
+            val score = cd.pre * hom * hom * hom
+            if (score > bs) { bs = score; best = FloatArray(8) { i -> val pt = cd.q[i / 2]; if (i % 2 == 0) ((pt[0] + 0.5) / w).toFloat() else ((pt[1] + 0.5) / h).toFloat() } }
         }
         return best?.let { Pair(it, bs) }
     }
@@ -202,6 +229,44 @@ object Detect {
             vals.add(sqrt(d))
         }
         vals.sort(); return vals[vals.size / 2]
+    }
+
+    /** Share of interior pixels whose chromaticity (shadow-proof color ratio) matches the interior median. A page is one paper color; a box that includes cloth or skin is not. */
+    private fun homogeneity(q: List<DoubleArray>, ch: Array<FloatArray>, w: Int, h: Int): Double {
+        var x0 = w.toDouble(); var x1 = 0.0; var y0 = h.toDouble(); var y1 = 0.0
+        for (p in q) { x0 = min(x0, p[0]); x1 = max(x1, p[0]); y0 = min(y0, p[1]); y1 = max(y1, p[1]) }
+        val rs = ArrayList<Float>(); val gs = ArrayList<Float>(); 
+        val cx = q.sumOf { it[0] } / 4; val cy = q.sumOf { it[1] } / 4
+        var y = y0.toInt() + 1
+        while (y < y1.toInt()) {
+            var x = x0.toInt() + 1
+            while (x < x1.toInt()) {
+                if (inside(q, x + 0.5, y + 0.5, cx, cy, 5.0)) {
+                    val i = y * w + x; val sum = ch[0][i] + ch[1][i] + ch[2][i]
+                    if (sum > 240f) { rs.add(ch[0][i] / sum); gs.add(ch[1][i] / sum) }
+                }
+                x += 2
+            }
+            y += 2
+        }
+        if (rs.size < 30) return 0.0
+        val mr = rs.sorted()[rs.size / 2]; val mg = gs.sorted()[gs.size / 2]
+        var ok = 0
+        for (k in rs.indices) if (hypot(rs[k] - mr, gs[k] - mg) < 0.013) ok++
+        return ok.toDouble() / rs.size
+    }
+
+    /** Point in convex quad, at least `margin` px inside every side. */
+    private fun inside(q: List<DoubleArray>, x: Double, y: Double, cx: Double, cy: Double, margin: Double): Boolean {
+        for (k in 0..3) {
+            val a = q[k]; val b = q[(k + 1) % 4]
+            val dx = b[0] - a[0]; val dy = b[1] - a[1]; val len = hypot(dx, dy); if (len < 1) return false
+            var d = ((x - a[0]) * -dy + (y - a[1]) * dx) / len
+            val dc = ((cx - a[0]) * -dy + (cy - a[1]) * dx) / len
+            if (dc < 0) d = -d
+            if (d < margin) return false
+        }
+        return true
     }
 }
 

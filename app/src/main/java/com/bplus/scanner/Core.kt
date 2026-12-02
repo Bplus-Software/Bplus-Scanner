@@ -139,7 +139,7 @@ object Img {
         val sc = 480f / maxOf(src.width, src.height)
         val b = if (sc < 1f) Bitmap.createScaledBitmap(src, (src.width * sc).toInt().coerceAtLeast(16), (src.height * sc).toInt().coerceAtLeast(16), true) else src
         val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
-        return try { Detect.quad(px, b.width, b.height) } catch (e: Throwable) { null }
+        return try { Detect.quadLetterboxed(px, b.width, b.height) } catch (e: Throwable) { null }
     }
 
     fun defaultQuad() = floatArrayOf(0.08f, 0.08f, 0.92f, 0.08f, 0.92f, 0.92f, 0.08f, 0.92f)
