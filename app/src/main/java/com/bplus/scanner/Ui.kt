@@ -188,13 +188,13 @@ class SignPad(c: Context) : View(c) {
 /** Gear icon button drawn with paths (no font or image dependency). */
 class GearButton(c: Context, desc: String, onClick: () -> Unit) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.text }
-    private val hole = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.panel }
+    private val hole = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.bg }
     init {
-        background = Ui.bg(Th.panel, 12, c); contentDescription = desc
+        contentDescription = desc
         setOnClickListener { onClick() }; isClickable = true
     }
     override fun onDraw(cv: Canvas) {
-        val cx = width / 2f; val cy = height / 2f; val r = minOf(width, height) * 0.26f
+        val cx = width / 2f; val cy = height / 2f; val r = Ui.dp(context, 40) * 0.17f
         for (i in 0 until 8) { cv.save(); cv.rotate(i * 45f, cx, cy); cv.drawRoundRect(cx - r * 0.22f, cy - r * 1.32f, cx + r * 0.22f, cy - r * 0.7f, r * 0.08f, r * 0.08f, p); cv.restore() }
         cv.drawCircle(cx, cy, r, p); cv.drawCircle(cx, cy, r * 0.42f, hole)
     }

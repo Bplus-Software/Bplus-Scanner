@@ -122,7 +122,7 @@ class MainActivity : ComponentActivity() {
         val c = this
         val page = Ui.page(c, "B+ Scanner", null)
         val top = page.getChildAt(0) as LinearLayout
-        top.addView(GearButton(c, L.t("الإعدادات", "Settings")) { showSettings() }, Ui.lp(Ui.dp(c, 46), Ui.dp(c, 46), 0f, 0, c))
+        top.addView(GearButton(c, L.t("الإعدادات", "Settings")) { showSettings() }, Ui.lp(Ui.dp(c, 40), Ui.dp(c, 40), 0f, 0, c))
         val search = EditText(c); search.hint = L.t("بحث في النص والأسماء", "Search names and text")
         search.setTextColor(Th.text); search.setHintTextColor(Th.muted); search.background = Ui.bg(Th.panel, 12, c)
         search.setPadding(Ui.dp(c, 14), Ui.dp(c, 10), Ui.dp(c, 14), Ui.dp(c, 10)); search.isSingleLine = true
