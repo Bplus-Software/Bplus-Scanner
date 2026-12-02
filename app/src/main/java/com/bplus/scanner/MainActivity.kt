@@ -372,6 +372,13 @@ class MainActivity : ComponentActivity() {
             reload()
         }, Ui.lp(0, -2, 1f, 3, c))
         bar.addView(Ui.btn(c, L.t("الكل", "Full page")) { pts = Img.defaultQuad().also { it[0] = 0f; it[1] = 0f; it[2] = 1f; it[3] = 0f; it[4] = 1f; it[5] = 1f; it[6] = 0f; it[7] = 1f }; reload() }, Ui.lp(0, -2, 1f, 3, c))
+        bar.addView(Ui.btn(c, L.t("تلقائي", "Auto")) {
+            val src0 = bmp
+            thread { val dq = Img.detectQuad(src0); ui.post {
+                if (bmp !== src0) return@post
+                if (dq == null) toast(L.t("ماقدرتش أحدد الورقة", "Could not find the page")) else { pts = dq; reload() }
+            } }
+        }, Ui.lp(0, -2, 1f, 3, c))
         bar.addView(Ui.btn(c, L.t("إعادة الالتقاط", "Retake")) { if (fromCamera) showCamera(s) else nextCrop(s) }, Ui.lp(0, -2, 1f, 3, c))
         bar.addView(Ui.btn(c, L.t("تأكيد", "Confirm"), true) {
             val q = view.pts.copyOf()

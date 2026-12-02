@@ -136,8 +136,11 @@ object Img {
 
     /** Returns TL,TR,BR,BL as normalized floats, or null when no page-like region is found. */
     fun detectQuad(src: Bitmap): FloatArray? {
-        val sc = 480f / maxOf(src.width, src.height)
-        val b = if (sc < 1f) Bitmap.createScaledBitmap(src, (src.width * sc).toInt().coerceAtLeast(16), (src.height * sc).toInt().coerceAtLeast(16), true) else src
+        // halve step by step so the reduction averages pixels instead of skipping them
+        var cur = src
+        while (maxOf(cur.width, cur.height) >= 960) cur = Bitmap.createScaledBitmap(cur, cur.width / 2, cur.height / 2, true)
+        val sc = 480f / maxOf(cur.width, cur.height)
+        val b = if (sc < 1f) Bitmap.createScaledBitmap(cur, (cur.width * sc).toInt().coerceAtLeast(16), (cur.height * sc).toInt().coerceAtLeast(16), true) else cur
         val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
         return try { Detect.quadLetterboxed(px, b.width, b.height) } catch (e: Throwable) { null }
     }

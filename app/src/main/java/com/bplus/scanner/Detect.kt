@@ -103,10 +103,11 @@ object Detect {
                 if (prof[d] < 0 || prof[d + 2] < 0 || prof[d - 1] < 0) break
                 // margin so far must look like paper
                 if (prof[d] < 0.82 * paper || (d >= 3 && cdev[d - 1] > 0.014)) break
-                val drop = (prof[d - 1] + prof[d]) / 2 - (prof[d + 1] + prof[d + 2]) / 2
+                if (prof[d + 3] < 0 || prof[d - 2] < 0) break
+                val drop = (prof[d - 2] + prof[d - 1] + prof[d]) / 3 - (prof[d + 1] + prof[d + 2] + prof[d + 3]) / 3
                 if (drop > bestDrop) { bestDrop = drop; bestD = d }
             }
-            if (bestDrop > 0.05 * paper && bestD >= 2) off[k] = bestD.toDouble()
+            if (bestDrop > 0.03 * paper && bestD >= 2) off[k] = bestD.toDouble()
         }
         if (off.all { it == 0.0 }) return b
         // rebuild corners from the shifted side lines

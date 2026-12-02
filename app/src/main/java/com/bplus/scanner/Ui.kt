@@ -56,12 +56,18 @@ object Ui {
     }
 }
 
-/** Draggable 4-corner crop view. Points are normalized to the image. */
+/** Draggable 4-corner crop view with side handles, relative dragging and a 4x loupe. Points are normalized to the image. */
 class CropView(c: Context, private val bmp: Bitmap, var pts: FloatArray) : View(c) {
-    private val lp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.accent; style = Paint.Style.STROKE; strokeWidth = 5f }
-    private val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.accent }
+    private val dn = c.resources.displayMetrics.density
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.accent; style = Paint.Style.STROKE; strokeWidth = 2.5f * dn }
+    private val fillQ = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = (Th.accent and 0x00FFFFFF) or 0x1A000000 }
+    private val ringFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = (Th.accent and 0x00FFFFFF) or 0x4D000000 }
+    private val ringLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt(); style = Paint.Style.STROKE; strokeWidth = 2f * dn }
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.accent }
+    private val white = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt() }
     private val ip = Paint(Paint.FILTER_BITMAP_FLAG)
-    private var drag = -1
+    private var drag = -1          // 0..3 corner, 4..7 side k-4 (between corner k and k+1)
+    private var lastX = 0f; private var lastY = 0f
     private var l = 0f; private var t = 0f; private var s = 1f
 
     private fun layoutImg() {
@@ -70,23 +76,32 @@ class CropView(c: Context, private val bmp: Bitmap, var pts: FloatArray) : View(
     }
     private fun px(i: Int) = l + pts[i * 2] * bmp.width * s
     private fun py(i: Int) = t + pts[i * 2 + 1] * bmp.height * s
+    private fun mx(k: Int) = (px(k) + px((k + 1) % 4)) / 2
+    private fun my(k: Int) = (py(k) + py((k + 1) % 4)) / 2
 
     override fun onDraw(cv: Canvas) {
         layoutImg()
         cv.drawBitmap(bmp, null, RectF(l, t, l + bmp.width * s, t + bmp.height * s), ip)
-        val p = Path(); p.moveTo(px(0), py(0)); for (i in 1..3) p.lineTo(px(i), py(i)); p.close(); cv.drawPath(p, lp)
-        for (i in 0..3) cv.drawCircle(px(i), py(i), 22f, fp)
+        val p = Path(); p.moveTo(px(0), py(0)); for (i in 1..3) p.lineTo(px(i), py(i)); p.close()
+        cv.drawPath(p, fillQ); cv.drawPath(p, line)
+        for (k in 0..3) { cv.drawCircle(mx(k), my(k), 7f * dn, white); cv.drawCircle(mx(k), my(k), 7f * dn, line) }
+        for (i in 0..3) { cv.drawCircle(px(i), py(i), 20f * dn, ringFill); cv.drawCircle(px(i), py(i), 20f * dn, ringLine); cv.drawCircle(px(i), py(i), 3f * dn, dot) }
         if (drag >= 0) drawLoupe(cv)
     }
 
-    /** Magnifier shown while a corner is dragged: 3x zoom around the corner, parked in the top corner away from the finger. */
+    private fun focusPoint(): FloatArray =
+        if (drag < 4) floatArrayOf(pts[drag * 2], pts[drag * 2 + 1])
+        else { val k = drag - 4; val k2 = (k + 1) % 4; floatArrayOf((pts[k * 2] + pts[k2 * 2]) / 2, (pts[k * 2 + 1] + pts[k2 * 2 + 1]) / 2) }
+
+    /** 4x magnifier with a cross on the exact point, parked on the opposite side of the screen from the finger. */
     private fun drawLoupe(cv: Canvas) {
-        val r = 110f; val zoom = 3f
-        val x = px(drag); val y = py(drag)
-        val cx = if (x < width / 2f) width - r - 16f else r + 16f
-        val cy = r + 16f
+        val r = 75f * dn; val zoom = 4f
+        val fp = focusPoint()
+        val fx = l + fp[0] * bmp.width * s
+        val cx = if (fx < width / 2f) width - r - 12f * dn else r + 12f * dn
+        val cy = r + 12f * dn
         val half = r / zoom / s
-        val bx = pts[drag * 2] * bmp.width; val by = pts[drag * 2 + 1] * bmp.height
+        val bx = fp[0] * bmp.width; val by = fp[1] * bmp.height
         val src = Rect((bx - half).toInt(), (by - half).toInt(), (bx + half).toInt(), (by + half).toInt())
         val dst = RectF(cx - r, cy - r, cx + r, cy + r)
         cv.save()
@@ -94,21 +109,31 @@ class CropView(c: Context, private val bmp: Bitmap, var pts: FloatArray) : View(
         cv.drawColor(0xFF000000.toInt())
         cv.drawBitmap(bmp, src, dst, ip)
         cv.restore()
-        val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.accent; style = Paint.Style.STROKE; strokeWidth = 5f }
+        val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Th.accent; style = Paint.Style.STROKE; strokeWidth = 3f * dn }
         cv.drawCircle(cx, cy, r, ring)
-        val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFF3B30.toInt(); strokeWidth = 3f }
-        cv.drawLine(cx - 14f, cy, cx + 14f, cy, cross); cv.drawLine(cx, cy - 14f, cx, cy + 14f, cross)
+        val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFF3B30.toInt(); strokeWidth = 1.5f * dn }
+        val a = 10f * dn
+        cv.drawLine(cx - a, cy, cx + a, cy, cross); cv.drawLine(cx, cy - a, cx, cy + a, cross)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                var best = 90f * 90f; drag = -1
+                drag = -1; var best = (48f * dn) * (48f * dn)
                 for (i in 0..3) { val dx = px(i) - e.x; val dy = py(i) - e.y; val d = dx * dx + dy * dy; if (d < best) { best = d; drag = i } }
+                if (drag < 0) {
+                    best = (40f * dn) * (40f * dn)
+                    for (k in 0..3) { val dx = mx(k) - e.x; val dy = my(k) - e.y; val d = dx * dx + dy * dy; if (d < best) { best = d; drag = 4 + k } }
+                }
+                lastX = e.x; lastY = e.y; invalidate()
             }
             MotionEvent.ACTION_MOVE -> if (drag >= 0) {
-                pts[drag * 2] = ((e.x - l) / (bmp.width * s)).coerceIn(0f, 1f)
-                pts[drag * 2 + 1] = ((e.y - t) / (bmp.height * s)).coerceIn(0f, 1f); invalidate()
+                // relative drag: the point moves by the finger's movement, so it never jumps and the finger can stay below it
+                val dx = (e.x - lastX) / (bmp.width * s); val dy = (e.y - lastY) / (bmp.height * s)
+                lastX = e.x; lastY = e.y
+                val ids = if (drag < 4) intArrayOf(drag) else intArrayOf(drag - 4, (drag - 3) % 4)
+                for (i in ids) { pts[i * 2] = (pts[i * 2] + dx).coerceIn(0f, 1f); pts[i * 2 + 1] = (pts[i * 2 + 1] + dy).coerceIn(0f, 1f) }
+                invalidate()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { drag = -1; invalidate() }
         }
