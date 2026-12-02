@@ -246,7 +246,10 @@ class MainActivity : ComponentActivity() {
             try {
                 val pt = pv.meteringPointFactory.createPoint(vx, vy)
                 val fut = cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE).setAutoCancelDuration(3, java.util.concurrent.TimeUnit.SECONDS).build())
-                fut.addListener({ then?.invoke() }, ContextCompat.getMainExecutor(c))
+                var fired = false
+                val fire = { if (!fired) { fired = true; then?.invoke() } }
+                fut.addListener({ fire() }, ContextCompat.getMainExecutor(c))
+                ui.postDelayed({ fire() }, 1500)
             } catch (e: Throwable) { then?.invoke() }
         }
         pv.setOnTouchListener { v, e -> if (e.action == android.view.MotionEvent.ACTION_UP && !busy) { focusAt(e.x, e.y, null); v.performClick() }; true }
@@ -277,7 +280,7 @@ class MainActivity : ComponentActivity() {
             val p = fut.get(); camProvider = p
             val prev = Preview.Builder().build(); prev.setSurfaceProvider(pv.surfaceProvider)
             p.unbindAll()
-            var stable = 0; var last: FloatArray? = null; var shown: FloatArray? = null; var lastGood = 0L
+            var steady = 0; val hist = ArrayList<FloatArray>(); var shown: FloatArray? = null; var lastGood = 0L
             val exec = java.util.concurrent.Executors.newSingleThreadExecutor(); anExec = exec
             val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).setTargetResolution(android.util.Size(480, 640)).build()
@@ -297,20 +300,27 @@ class MainActivity : ComponentActivity() {
                     }
                     var area = 1f
                     if (q != null) { var a2 = 0f; for (i in 0..3) { val j = (i + 1) % 4; a2 += q[i * 2] * q[j * 2 + 1] - q[j * 2] * q[i * 2 + 1] }; area = Math.abs(a2) / 2f }
-                    val qq = q; val small = qq != null && area < 0.34f
+                    val qq = q; val small = qq != null && area < 0.34f; val tooSmall = qq != null && area < 0.20f
                     ui.post {
-                        val l = last
-                        if (qq != null && l != null && qq.indices.all { Math.abs(qq[it] - l[it]) < 0.02f }) stable++ else stable = 0
-                        last = qq
                         if (qq != null) {
                             lastGood = android.os.SystemClock.uptimeMillis()
+                            hist.add(qq); if (hist.size > 5) hist.removeAt(0)
+                            // per-coordinate median of the last detections kills one-frame flips between candidate rectangles
+                            val med = FloatArray(8) { i -> hist.map { it[i] }.sorted()[hist.size / 2] }
                             val sh = shown
-                            shown = if (sh != null && qq.indices.all { Math.abs(qq[it] - sh[it]) < 0.02f }) FloatArray(8) { sh[it] * 0.5f + qq[it] * 0.5f } else qq
-                        } else shown = null
+                            val old = sh
+                            if (sh == null) shown = med
+                            else {
+                                val dmax = (0 until 8).maxOf { Math.abs(med[it] - sh[it]) }
+                                shown = if (dmax < 0.02f) sh else if (dmax > 0.08f) med else FloatArray(8) { sh[it] * 0.65f + med[it] * 0.35f }
+                            }
+                            val o2 = old; val n2 = shown!!
+                            if (o2 != null && (0 until 8).maxOf { Math.abs(n2[it] - o2[it]) } < 0.01f) steady++ else steady = 0
+                        } else { shown = null; hist.clear(); steady = 0 }
                         ov.quad = shown; ov.invalidate()
                         if (small) { hintTv.text = L.t("قرّب الورقة", "Move closer"); hintTv.visibility = View.VISIBLE } else hintTv.visibility = View.GONE
-                        if (auto && stable >= 6 && !busy && !focusing && !small && shown != null) {
-                            stable = 0; focusing = true
+                        if (auto && steady >= 5 && !busy && !focusing && !tooSmall && shown != null) {
+                            steady = 0; focusing = true
                             val sh2 = shown!!
                             focusAt(sh2.filterIndexed { i, _ -> i % 2 == 0 }.average().toFloat() * ov.width, sh2.filterIndexed { i, _ -> i % 2 == 1 }.average().toFloat() * ov.height) {
                                 ui.postDelayed({ focusing = false; if (!busy && camProvider != null) shoot() }, 250)
@@ -324,7 +334,7 @@ class MainActivity : ComponentActivity() {
             val r = object : Runnable {
                 override fun run() {
                     if (camProvider == null) return
-                    if (shown != null && android.os.SystemClock.uptimeMillis() - lastGood > 600) { shown = null; last = null; stable = 0; ov.quad = null; ov.invalidate() }
+                    if (shown != null && android.os.SystemClock.uptimeMillis() - lastGood > 800) { shown = null; hist.clear(); steady = 0; ov.quad = null; ov.invalidate() }
                     ui.postDelayed(this, 150)
                 }
             }
