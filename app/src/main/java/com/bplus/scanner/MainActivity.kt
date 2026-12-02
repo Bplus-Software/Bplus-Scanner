@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
     private val backStack = ArrayList<() -> Unit>()
     private var camProvider: ProcessCameraProvider? = null
     private var camLoop: Runnable? = null
+    private var anExec: java.util.concurrent.ExecutorService? = null
     private var pendingPdf: ByteArray? = null
     private var pendingTxt: String? = null
     private var afterPermission: (() -> Unit)? = null
@@ -256,40 +257,46 @@ class MainActivity : ComponentActivity() {
             val p = fut.get(); camProvider = p
             val prev = Preview.Builder().build(); prev.setSurfaceProvider(pv.surfaceProvider)
             p.unbindAll()
-            camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, capture)
-            var stable = 0; var last: FloatArray? = null; var shown: FloatArray? = null; var misses = 0; var working = false
+            var stable = 0; var last: FloatArray? = null; var shown: FloatArray? = null; var lastGood = 0L
+            val exec = java.util.concurrent.Executors.newSingleThreadExecutor(); anExec = exec
+            val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).setTargetResolution(android.util.Size(480, 640)).build()
+            analysis.setAnalyzer(exec) { img ->
+                try {
+                    if (camProvider == null || busy) return@setAnalyzer
+                    val deg = img.imageInfo.rotationDegrees
+                    var bm = img.toBitmap()
+                    if (deg != 0) bm = Img.rotate(bm, deg)
+                    var q = Img.detectQuad(bm)
+                    val vw = pv.width.toFloat(); val vh = pv.height.toFloat()
+                    if (q != null && vw > 0 && vh > 0 && Math.abs(bm.width / bm.height.toFloat() - vw / vh) > 0.02f) {
+                        val sc = minOf(vw / bm.width, vh / bm.height)
+                        val ox = (vw - bm.width * sc) / 2; val oy = (vh - bm.height * sc) / 2
+                        val bw = bm.width; val bh = bm.height; val q0 = q
+                        q = FloatArray(8) { i -> if (i % 2 == 0) (ox + q0[i] * bw * sc) / vw else (oy + q0[i] * bh * sc) / vh }
+                    }
+                    val qq = q
+                    ui.post {
+                        val l = last
+                        if (qq != null && l != null && qq.indices.all { Math.abs(qq[it] - l[it]) < 0.02f }) stable++ else stable = 0
+                        last = qq
+                        if (qq != null) {
+                            lastGood = android.os.SystemClock.uptimeMillis()
+                            val sh = shown
+                            shown = if (sh != null && qq.indices.all { Math.abs(qq[it] - sh[it]) < 0.02f }) FloatArray(8) { sh[it] * 0.5f + qq[it] * 0.5f } else qq
+                        } else shown = null
+                        ov.quad = shown; ov.invalidate()
+                        if (auto && stable >= 5 && !busy) { stable = 0; shoot() }
+                    }
+                } catch (e: Throwable) { } finally { img.close() }
+            }
+            camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, capture, analysis)
+            // Watchdog: never keep a box on screen that is older than 600 ms.
             val r = object : Runnable {
                 override fun run() {
                     if (camProvider == null) return
-                    val bm = pv.bitmap
-                    if (bm != null && !working && !busy) {
-                        working = true
-                        val vw = pv.width.toFloat(); val vh = pv.height.toFloat()
-                        thread {
-                            var q = Img.detectQuad(bm)
-                            // If the bitmap holds only the picture (no bars), map it into the letterboxed picture rect of the view.
-                            if (q != null && vw > 0 && vh > 0 && Math.abs(bm.width / bm.height.toFloat() - vw / vh) > 0.02f) {
-                                val sc = minOf(vw / bm.width, vh / bm.height)
-                                val ox = (vw - bm.width * sc) / 2; val oy = (vh - bm.height * sc) / 2
-                                q = FloatArray(8) { i -> if (i % 2 == 0) (ox + q!![i] * bm.width * sc) / vw else (oy + q!![i] * bm.height * sc) / vh }
-                            }
-                            val qq = q
-                            ui.post {
-                                working = false
-                                val l = last
-                                if (qq != null && l != null && qq.indices.all { Math.abs(qq[it] - l[it]) < 0.02f }) stable++ else stable = 0
-                                last = qq
-                                if (qq != null) {
-                                    misses = 0
-                                    val sh = shown
-                                    shown = if (sh != null && qq.indices.all { Math.abs(qq[it] - sh[it]) < 0.08f }) FloatArray(8) { sh[it] * 0.5f + qq[it] * 0.5f } else qq
-                                } else if (++misses >= 2) shown = null
-                                ov.quad = shown; ov.invalidate()
-                                if (auto && stable >= 5 && !busy) { stable = 0; shoot() }
-                            }
-                        }
-                    }
-                    ui.postDelayed(this, 400)
+                    if (shown != null && android.os.SystemClock.uptimeMillis() - lastGood > 600) { shown = null; last = null; stable = 0; ov.quad = null; ov.invalidate() }
+                    ui.postDelayed(this, 150)
                 }
             }
             camLoop = r; ui.postDelayed(r, 800)
@@ -297,7 +304,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopCamera() {
-        camLoop?.let { ui.removeCallbacks(it) }; camLoop = null
+        camLoop?.let { ui.removeCallbacks(it) }; camLoop = null; anExec?.shutdown(); anExec = null
         try { camProvider?.unbindAll() } catch (e: Exception) { }
         camProvider = null
     }
