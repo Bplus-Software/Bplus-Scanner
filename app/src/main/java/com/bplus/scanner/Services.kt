@@ -44,31 +44,44 @@ object Ocr {
         return root
     }
 
-    @Synchronized
-    fun run(ctx: Context, bmp: Bitmap, useBest: Boolean): String {
-        val best = useBest && bestInstalled(ctx)
+    private fun runWith(ctx: Context, bmp: Bitmap, best: Boolean): String {
         val root = prepare(ctx, best)
         val api = TessBaseAPI()
         try {
-            if (!api.init(root.absolutePath, "ara+eng")) return ""
+            if (!api.init(root.absolutePath, "ara+eng")) throw IllegalStateException("OCR engine did not start")
             api.setImage(Img.fit(bmp, 2200))
             return (api.getUTF8Text() ?: "").trim()
         } finally { api.recycle() }
     }
 
+    /** Throws when the engine fails; a broken accurate model falls back to the bundled one. */
+    @Synchronized
+    fun run(ctx: Context, bmp: Bitmap, useBest: Boolean): String {
+        val best = useBest && bestInstalled(ctx)
+        return try { runWith(ctx, bmp, best) } catch (e: Exception) { if (best) runWith(ctx, bmp, false) else throw e }
+    }
+
     fun downloadBest(ctx: Context, progress: (Int) -> Unit): Boolean {
+        val dest = File(bestDir(ctx), "tessdata/ara.traineddata"); dest.parentFile?.mkdirs()
+        val tmp = File(dest.path + ".part")
         return try {
             val c = URL(BEST_URL).openConnection() as HttpURLConnection
             c.connectTimeout = 15000; c.readTimeout = 30000
             val total = c.contentLengthLong
-            val dest = File(bestDir(ctx), "tessdata/ara.traineddata"); dest.parentFile?.mkdirs()
-            val tmp = File(dest.path + ".part")
             c.inputStream.use { i -> tmp.outputStream().use { o ->
                 val b = ByteArray(65536); var n = 0L; var r: Int
                 while (i.read(b).also { r = it } > 0) { o.write(b, 0, r); n += r; if (total > 0) progress((n * 100 / total).toInt()) }
             } }
-            if (tmp.length() < 5_000_000) { tmp.delete(); false } else { tmp.renameTo(dest); true }
-        } catch (e: Exception) { false }
+            if (tmp.length() < 5_000_000 || (total > 0 && tmp.length() != total)) { tmp.delete(); return false }
+            // prove the engine can load it before it counts as installed
+            val probeDir = File(ctx.cacheDir, "tessprobe/tessdata"); probeDir.mkdirs()
+            tmp.copyTo(File(probeDir, "ara.traineddata"), true)
+            val api = TessBaseAPI()
+            val ok = try { api.init(probeDir.parentFile!!.absolutePath, "ara") } finally { api.recycle(); probeDir.parentFile?.deleteRecursively() }
+            if (!ok) { tmp.delete(); return false }
+            if (!tmp.renameTo(dest)) { tmp.delete(); return false }
+            true
+        } catch (e: Exception) { tmp.delete(); false }
     }
 }
 
@@ -76,46 +89,67 @@ object Backup {
     private fun stamp() = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
 
     fun backupTo(ctx: Context, store: Store, tree: Uri): Boolean {
+        val tmp = File(ctx.cacheDir, "backup.zip")
+        var doc: Uri? = null
         return try {
-            val tmp = File(ctx.cacheDir, "backup.zip")
             ZipOutputStream(tmp.outputStream().buffered()).use { z ->
                 store.root.walkTopDown().filter { it.isFile && it.name != "tmp.jpg" && it.name != "index.tmp" }.forEach { f ->
                     z.putNextEntry(ZipEntry(f.relativeTo(store.root).path)); f.inputStream().use { it.copyTo(z) }; z.closeEntry()
                 }
             }
             val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-            val doc = DocumentsContract.createDocument(ctx.contentResolver, parent, "application/zip", "BPlus-Scanner-backup-${stamp()}.zip") ?: return false
+            doc = DocumentsContract.createDocument(ctx.contentResolver, parent, "application/zip", "BPlus-Scanner-backup-${stamp()}.zip") ?: return false
             ctx.contentResolver.openOutputStream(doc)!!.use { o -> tmp.inputStream().use { it.copyTo(o) } }
-            tmp.delete(); true
-        } catch (e: Exception) { false }
+            // read it back: the copy must have the same size as what we wrote
+            var n = 0L
+            ctx.contentResolver.openInputStream(doc)!!.use { i -> val b = ByteArray(65536); var r: Int; while (i.read(b).also { r = it } > 0) n += r }
+            if (n != tmp.length()) throw java.io.IOException("backup size mismatch")
+            true
+        } catch (e: Exception) {
+            try { doc?.let { DocumentsContract.deleteDocument(ctx.contentResolver, it) } } catch (x: Exception) { }
+            false
+        } finally { tmp.delete() }
     }
 
-    /** Restores from a backup zip; existing documents with the same id are replaced, others stay. */
+    /** Restores from a backup zip; existing documents with the same id are replaced, others stay.
+     *  Everything is unpacked to a temp folder and checked first; the library is only touched for documents that are complete. */
     fun restore(ctx: Context, store: Store, zip: Uri): Int {
+        val work = File(ctx.cacheDir, "restore_tmp"); work.deleteRecursively(); work.mkdirs()
         return try {
-            val canon = store.root.canonicalPath + File.separator
-            val before = store.list()
-            val tmpIdx = File(ctx.cacheDir, "restored_index.json"); tmpIdx.delete()
+            val canon = work.canonicalPath + File.separator
             ZipInputStream(ctx.contentResolver.openInputStream(zip)!!.buffered()).use { z ->
                 var e = z.nextEntry
                 while (e != null) {
-                    val target = if (e.name == "index.json") tmpIdx else File(store.root, e.name)
-                    if (target == tmpIdx || target.canonicalPath.startsWith(canon)) {
-                        if (!e.isDirectory) { target.parentFile?.mkdirs(); target.outputStream().use { z.copyTo(it) } }
-                    }
+                    val target = File(work, e.name)
+                    if (target.canonicalPath.startsWith(canon) && !e.isDirectory) { target.parentFile?.mkdirs(); target.outputStream().use { z.copyTo(it) } }
                     e = z.nextEntry
                 }
             }
-            if (!tmpIdx.exists()) return -1
-            val a = JSONArray(tmpIdx.readText()); val merged = before.toMutableList(); var n = 0
+            val idx = File(work, "index.json"); if (!idx.exists()) return -1
+            val a = JSONArray(idx.readText()); var n = 0
+            val ready = ArrayList<Doc>()
             for (i in 0 until a.length()) {
                 val o = a.getJSONObject(i)
                 val d = Doc(o.getString("id"), o.getString("name"), o.getLong("time"), o.getInt("pages"), o.optString("ocr", ""))
-                if (!File(store.root, d.id).isDirectory) continue
-                merged.removeAll { it.id == d.id }; merged.add(d); n++
+                if (!d.id.matches(Regex("[A-Za-z0-9_-]+"))) continue
+                if (d.pages <= 0 || (0 until d.pages).any { !File(work, "${d.id}/p$it.jpg").exists() }) continue
+                ready.add(d)
             }
-            merged.sortByDescending { it.time }; store.save(merged); tmpIdx.delete(); n
-        } catch (e: Exception) { -1 }
+            synchronized(store) {
+                val merged = store.list()
+                for (d in ready) {
+                    val fresh = File(store.root, ".r_${d.id}"); fresh.deleteRecursively()
+                    File(work, d.id).copyRecursively(fresh, true)
+                    val live = File(store.root, d.id); val old = File(store.root, ".o_${d.id}")
+                    if (live.exists()) { old.deleteRecursively(); if (!live.renameTo(old)) { fresh.deleteRecursively(); continue } }
+                    if (!fresh.renameTo(live)) { if (old.exists()) old.renameTo(live); fresh.deleteRecursively(); continue }
+                    old.deleteRecursively()
+                    merged.removeAll { it.id == d.id }; merged.add(d); n++
+                }
+                merged.sortByDescending { it.time }; store.save(merged)
+            }
+            n
+        } catch (e: Exception) { -1 } finally { work.deleteRecursively() }
     }
 }
 
@@ -149,23 +183,26 @@ object Updater {
         return Release(v, apk.getString("browser_download_url"), apk.optLong("size"), m?.groupValues?.get(1)?.lowercase() ?: "", body.take(300))
     }
 
+    /** True when the last latest() could not reach part of what it needed (network, rate limit); "no newer version" is then not proven. */
+    @Volatile var incomplete = false
+
     /** Returns the newest release (including pre-releases) that has an APK and a SHA-256, or null.
-     *  GitHub's release list can lag behind a new release (a 1.0.10 was missing for over 30 minutes), so the
-     *  list is not trusted alone: the next few version tags are also looked up directly. */
+     *  GitHub's release list can lag behind a new release, so the next few version tags are also looked up directly.
+     *  A 404 on a tag means "no such version"; any other failure marks the check incomplete. */
     fun latest(cur: String = ""): Release? {
+        incomplete = false
         var best: Release? = null
         fun offer(rel: Release?) { if (rel != null && (best == null || newer(rel.version, best!!.version))) best = rel }
-        try { val a = JSONArray(get(API)); for (i in 0 until a.length()) offer(parse(a.getJSONObject(i))) } catch (e: Exception) { }
+        try { val a = JSONArray(get(API)); for (i in 0 until a.length()) offer(parse(a.getJSONObject(i))) } catch (e: Exception) { incomplete = true }
         val base = (best?.version ?: cur).ifEmpty { cur }
         val parts = base.split('.').map { it.toIntOrNull() ?: 0 }
         if (parts.size >= 3) {
             val tags = ArrayList<String>()
-            for (n in 1..6) tags.add("${parts[0]}.${parts[1]}.${parts[2] + n}")
-            tags.add("${parts[0]}.${parts[1] + 1}.0"); tags.add("${parts[0] + 1}.0.0")
+            for (n in 1..3) tags.add("${parts[0]}.${parts[1]}.${parts[2] + n}")
+            tags.add("${parts[0]}.${parts[1] + 1}.0")
             for (t in tags) try {
-                val r = JSONObject(get("https://api.github.com/repos/Bplus-Software/Bplus-Scanner/releases/tags/v$t"))
-                offer(parse(r))
-            } catch (e: Exception) { }
+                offer(parse(JSONObject(get("https://api.github.com/repos/Bplus-Software/Bplus-Scanner/releases/tags/v$t"))))
+            } catch (e: java.io.FileNotFoundException) { } catch (e: Exception) { incomplete = true }
         }
         return best
     }

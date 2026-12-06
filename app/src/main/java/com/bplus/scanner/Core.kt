@@ -44,65 +44,108 @@ class Prefs(ctx: Context) {
 
 data class Doc(val id: String, var name: String, var time: Long, var pages: Int, var ocr: String)
 
-class Store(private val ctx: Context) {
-    val root = File(ctx.filesDir, "lib").apply { mkdirs() }
+class Store(base: File) {
+    constructor(ctx: Context) : this(ctx.filesDir)
+    val root = File(base, "lib").apply { mkdirs() }
     private val index = File(root, "index.json")
+    private val bak = File(root, "index.bak")
 
-    fun list(): MutableList<Doc> {
-        val out = mutableListOf<Doc>()
-        try {
-            if (!index.exists()) return out
-            val a = JSONArray(index.readText())
+    private fun readIndex(f: File): MutableList<Doc>? {
+        if (!f.exists()) return null
+        return try {
+            val a = JSONArray(f.readText()); val out = mutableListOf<Doc>()
             for (i in 0 until a.length()) {
                 val o = a.getJSONObject(i)
-                if (File(root, o.getString("id")).isDirectory)
-                    out.add(Doc(o.getString("id"), o.getString("name"), o.getLong("time"), o.getInt("pages"), o.optString("ocr", "")))
+                out.add(Doc(o.getString("id"), o.getString("name"), o.getLong("time"), o.getInt("pages"), o.optString("ocr", "")))
             }
-        } catch (e: Exception) { }
+            out
+        } catch (e: Exception) { null }
+    }
+
+    /** Last resort when both index files are unreadable: rebuild the list from the document folders. */
+    private fun rebuild(): MutableList<Doc> {
+        val out = mutableListOf<Doc>()
+        root.listFiles()?.filter { it.isDirectory && it.name.startsWith("d") }?.forEach { dir ->
+            var n = 0; while (File(dir, "p$n.jpg").exists()) n++
+            if (n > 0) out.add(Doc(dir.name, "Recovered " + dir.name.removePrefix("d"), dir.lastModified(), n, ""))
+        }
+        out.sortByDescending { it.time }
         return out
     }
 
-    fun save(l: List<Doc>) {
+    @Synchronized fun list(): MutableList<Doc> {
+        var l = readIndex(index)
+        if (l == null && index.exists()) {       // present but unreadable: use the previous copy, else rebuild
+            // previous good copy keeps names and text; folders it does not know about are added back too
+            l = readIndex(bak) ?: mutableListOf()
+            val known = l.map { it.id }.toSet()
+            l.addAll(rebuild().filter { it.id !in known && File(root, it.id).isDirectory })
+            l.sortByDescending { it.time }
+            try { save(l) } catch (e: Exception) { }
+        }
+        if (l == null) return mutableListOf()
+        return l.filter { File(root, it.id).isDirectory }.toMutableList()
+    }
+
+    /** Writes to a temp file, flushes it to disk, keeps the previous good index as index.bak, then swaps. */
+    @Synchronized fun save(l: List<Doc>) {
         val a = JSONArray()
         l.forEach { a.put(JSONObject().put("id", it.id).put("name", it.name).put("time", it.time).put("pages", it.pages).put("ocr", it.ocr)) }
-        val tmp = File(root, "index.tmp"); tmp.writeText(a.toString()); tmp.renameTo(index)
+        val tmp = File(root, "index.tmp")
+        java.io.FileOutputStream(tmp).use { o -> o.write(a.toString().toByteArray()); o.fd.sync() }
+        if (readIndex(index) != null) index.copyTo(bak, true)
+        if (!tmp.renameTo(index)) throw java.io.IOException("index rename failed")
     }
 
     fun pageFile(id: String, i: Int) = File(root, "$id/p$i.jpg")
 
-    fun addDoc(name: String, pages: List<Bitmap>): Doc {
+    private fun writeJpeg(b: Bitmap, f: File) {
+        f.outputStream().use { if (!b.compress(Bitmap.CompressFormat.JPEG, 92, it)) throw java.io.IOException("jpeg write failed") }
+    }
+
+    @Synchronized fun addDoc(name: String, pages: List<Bitmap>): Doc {
         val id = "d" + System.currentTimeMillis()
-        File(root, id).mkdirs()
-        pages.forEachIndexed { i, b -> pageFile(id, i).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 92, it) } }
-        val d = Doc(id, name, System.currentTimeMillis(), pages.size, "")
-        val l = list(); l.add(0, d); save(l)
-        return d
+        try {
+            File(root, id).mkdirs()
+            pages.forEachIndexed { i, b -> writeJpeg(b, pageFile(id, i)) }
+            val d = Doc(id, name, System.currentTimeMillis(), pages.size, "")
+            val l = list(); l.add(0, d); save(l)
+            return d
+        } catch (e: Throwable) { File(root, id).deleteRecursively(); throw e }
     }
 
-    fun appendPages(d: Doc, pages: List<Bitmap>) {
-        pages.forEachIndexed { i, b -> pageFile(d.id, d.pages + i).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 92, it) } }
-        d.pages += pages.size; d.ocr = ""
-        update(d)
+    @Synchronized fun appendPages(d: Doc, pages: List<Bitmap>) {
+        val cur = list().firstOrNull { it.id == d.id } ?: d
+        try {
+            pages.forEachIndexed { i, b -> writeJpeg(b, pageFile(cur.id, cur.pages + i)) }
+        } catch (e: Throwable) { for (i in pages.indices) pageFile(cur.id, cur.pages + i).delete(); throw e }
+        cur.pages += pages.size; cur.ocr = ""
+        d.pages = cur.pages; d.ocr = ""
+        update(cur)
     }
 
-    fun update(d: Doc) { val l = list(); val i = l.indexOfFirst { it.id == d.id }; if (i >= 0) l[i] = d; save(l) }
+    @Synchronized fun update(d: Doc) { val l = list(); val i = l.indexOfFirst { it.id == d.id }; if (i >= 0) l[i] = d; save(l) }
 
-    fun delete(d: Doc) { File(root, d.id).deleteRecursively(); save(list().filter { it.id != d.id }) }
+    /** Changes only the OCR text of one document, so a slow OCR thread cannot overwrite newer page counts or names. */
+    @Synchronized fun setOcr(id: String, text: String) { val l = list(); val i = l.indexOfFirst { it.id == id }; if (i >= 0) { l[i].ocr = text; save(l) } }
 
-    fun deletePage(d: Doc, i: Int) {
-        pageFile(d.id, i).delete()
-        for (k in i + 1 until d.pages) pageFile(d.id, k).renameTo(pageFile(d.id, k - 1))
-        d.pages -= 1; d.ocr = ""
-        if (d.pages == 0) delete(d) else update(d)
+    @Synchronized fun delete(d: Doc) { File(root, d.id).deleteRecursively(); save(list().filter { it.id != d.id }) }
+
+    @Synchronized fun deletePage(d: Doc, i: Int) {
+        val cur = list().firstOrNull { it.id == d.id } ?: d
+        pageFile(cur.id, i).delete()
+        for (k in i + 1 until cur.pages) pageFile(cur.id, k).renameTo(pageFile(cur.id, k - 1))
+        cur.pages -= 1; cur.ocr = ""; d.pages = cur.pages; d.ocr = ""
+        if (cur.pages == 0) delete(cur) else update(cur)
     }
 
-    fun swapPages(d: Doc, a: Int, b: Int) {
+    @Synchronized fun swapPages(d: Doc, a: Int, b: Int) {
         if (a < 0 || b < 0 || a >= d.pages || b >= d.pages) return
         val fa = pageFile(d.id, a); val fb = pageFile(d.id, b); val t = File(root, "${d.id}/tmp.jpg")
         fa.renameTo(t); fb.renameTo(fa); t.renameTo(fb); d.ocr = ""; update(d)
     }
 
-    fun merge(a: Doc, b: Doc) {
+    @Synchronized fun merge(a: Doc, b: Doc) {
         for (k in 0 until b.pages) pageFile(b.id, k).copyTo(pageFile(a.id, a.pages + k), true)
         a.pages += b.pages; a.ocr = ""; update(a); delete(b)
     }

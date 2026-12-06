@@ -51,12 +51,13 @@ class MainActivity : ComponentActivity() {
         if (ok) afterPermission?.invoke() else toast(L.t("الكاميرا مطلوبة للمسح", "Camera permission is needed to scan"))
     }
     private val pickImages = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { afterImport?.invoke(it) }
-    private val savePdf = registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { u ->
-        val b = pendingPdf; if (u != null && b != null) { contentResolver.openOutputStream(u)?.use { it.write(b) }; toast(L.t("تم الحفظ", "Saved")) }
+    private fun writeUri(u: Uri, b: ByteArray?) {
+        val ok = b != null && try { contentResolver.openOutputStream(u, "wt")?.use { it.write(b); it.flush(); true } ?: false } catch (e: Exception) { false }
+        toast(if (ok) L.t("تم الحفظ", "Saved") else L.t("تعذّر الحفظ، حاول مرة أخرى", "Could not save, try again"))
     }
-    private val saveTxt = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { u ->
-        val s = pendingTxt; if (u != null && s != null) { contentResolver.openOutputStream(u)?.use { it.write(s.toByteArray()) }; toast(L.t("تم الحفظ", "Saved")) }
-    }
+    private val savePdf = registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { u -> if (u != null) writeUri(u, pendingPdf) }
+    private val saveTxt = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { u -> if (u != null) writeUri(u, pendingTxt?.toByteArray()) }
+    private var anFails = 0
     private var afterTree: ((Uri) -> Unit)? = null
     private val pickTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
         if (u != null) {
@@ -66,8 +67,9 @@ class MainActivity : ComponentActivity() {
     }
     private val pickZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         if (u != null) thread {
+            val rd = ui.let { h -> val r = arrayOfNulls<AlertDialog>(1); val l = java.util.concurrent.CountDownLatch(1); h.post { r[0] = AlertDialog.Builder(this).setMessage(L.t("جاري الاستعادة...", "Restoring...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }; l.countDown() }; l.await(); r[0] }
             val n = Backup.restore(this, store, u)
-            ui.post { toast(if (n >= 0) L.t("تمت استعادة $n مستند", "Restored $n documents") else L.t("فشلت الاستعادة", "Restore failed")); showLibrary() }
+            ui.post { rd?.dismiss(); toast(if (n >= 0) L.t("تمت استعادة $n مستند", "Restored $n documents") else L.t("فشلت الاستعادة", "Restore failed")); showLibrary() }
         }
     }
 
@@ -177,14 +179,16 @@ class MainActivity : ComponentActivity() {
         s.filter = prefs.filter
         afterImport = { uris ->
             if (uris.isNotEmpty()) thread {
+                var bad = 0
                 uris.forEach { u ->
                     try {
                         val f = File(cacheDir, "imp_${System.nanoTime()}.jpg")
                         contentResolver.openInputStream(u)?.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
-                        Img.decode(f.absolutePath, 3000)?.let { s.queue.addLast(it) }; f.delete()
-                    } catch (e: Exception) { }
+                        val bm = Img.decode(f.absolutePath, 3000); f.delete()
+                        if (bm != null) s.queue.addLast(bm) else bad++
+                    } catch (e: Throwable) { bad++ }
                 }
-                ui.post { nextCrop(s) }
+                ui.post { if (bad > 0) toast(L.t("تعذّر فتح $bad من الصور", "$bad image(s) could not be opened")); nextCrop(s) }
             }
         }
         pickImages.launch("image/*")
@@ -282,7 +286,7 @@ class MainActivity : ComponentActivity() {
             val prev = Preview.Builder().build(); prev.setSurfaceProvider(pv.surfaceProvider)
             p.unbindAll()
             var steady = 0; val hist = ArrayList<FloatArray>(); var shown: FloatArray? = null; var lastGood = 0L
-            val exec = java.util.concurrent.Executors.newSingleThreadExecutor(); anExec = exec
+            anFails = 0; val exec = java.util.concurrent.Executors.newSingleThreadExecutor(); anExec = exec
             val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).setTargetResolution(android.util.Size(480, 640)).build()
             analysis.setAnalyzer(exec) { img ->
@@ -328,7 +332,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                } catch (e: Throwable) { } finally { img.close() }
+                } catch (e: Throwable) { if (++anFails == 20) ui.post { toast(L.t("الكشف التلقائي لا يعمل، استخدم زر الالتقاط", "Auto detection is not working, use the shutter button")) } } finally { img.close() }
             }
             camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, capture, analysis)
             // Watchdog: never keep a box on screen that is older than 600 ms.
@@ -506,10 +510,15 @@ class MainActivity : ComponentActivity() {
             val name = txt.ifBlank { "Scan" }
             val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري الحفظ...", "Saving...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
             thread {
-                val outs = s.pages.map { Img.render(it, s.filter, s.shadow, s.bright, s.contrast) }
-                val d = s.target?.also { store.appendPages(it, outs) } ?: store.addDoc(name, outs)
-                ui.post { dlg.dismiss(); showDoc(d) }
-                runOcrFor(d)
+                try {
+                    val outs = s.pages.map { Img.render(it, s.filter, s.shadow, s.bright, s.contrast) }
+                    val d = s.target?.also { store.appendPages(it, outs) } ?: store.addDoc(name, outs)
+                    ui.post { dlg.dismiss(); showDoc(d) }
+                    runOcrFor(d)
+                } catch (e: Throwable) {
+                    // keep the scanned pages in the session so nothing is lost, and say so
+                    ui.post { dlg.dismiss(); toast(L.t("تعذّر الحفظ (الذاكرة أو المساحة ممتلئة). الصفحات ما زالت هنا، حاول مرة أخرى.", "Could not save (memory or storage is full). Your pages are still here, try again.")) }
+                }
             }
         }
     }
@@ -519,8 +528,8 @@ class MainActivity : ComponentActivity() {
             try {
                 val sb = StringBuilder()
                 for (i in 0 until d.pages) { store.load(d, i, 2200)?.let { sb.append(Ocr.run(this, it, prefs.useBest)).append("\n") } }
-                d.ocr = sb.toString().trim(); store.update(d)
-            } catch (e: Throwable) { }
+                d.ocr = sb.toString().trim(); store.setOcr(d.id, d.ocr)
+            } catch (e: Throwable) { }   // background indexing only: failing leaves the text empty, and Text/Export say so when asked
         }
     }
 
@@ -546,9 +555,9 @@ class MainActivity : ComponentActivity() {
                     AlertDialog.Builder(c).setView(v).setPositiveButton(L.t("إغلاق", "Close"), null).create().also { rtlD(it) }.also { it.show() } } }
             }
             r.addView(Ui.tv(c, L.t("صفحة ", "Page ") + (i + 1), 15f).apply { setPadding(Ui.dp(c, 10), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
-            r.addView(Ui.btn(c, "^") { store.swapPages(d, i, i - 1); backStack.removeLast(); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
-            r.addView(Ui.btn(c, "v") { store.swapPages(d, i, i + 1); backStack.removeLast(); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
-            r.addView(Ui.btn(c, "x") { store.deletePage(d, i); backStack.removeLast(); if (d.pages == 0) showLibrary() else showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
+            r.addView(Ui.btn(c, "\u2191") { store.swapPages(d, i, i - 1); backStack.removeLast(); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
+            r.addView(Ui.btn(c, "\u2193") { store.swapPages(d, i, i + 1); backStack.removeLast(); showDoc(d) }.apply { minimumWidth = 0; minWidth = 0 })
+            r.addView(Ui.btn(c, "\u00D7") { Sheet.confirm(c, L.t("حذف هذه الصفحة؟", "Delete this page?"), L.t("حذف", "Delete"), true) { store.deletePage(d, i); backStack.removeLast(); if (d.pages == 0) showLibrary() else showDoc(d) } }.apply { minimumWidth = 0; minWidth = 0 })
             list.addView(r, Ui.lp(-1, -2, 0f, 3, c))
         }
         val b1 = Ui.row(c)
@@ -574,10 +583,11 @@ class MainActivity : ComponentActivity() {
         if (d.ocr.isNotBlank()) { showText(d.ocr); return }
         val dlg = AlertDialog.Builder(this).setMessage(L.t("جاري استخراج النص...", "Extracting text...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
         thread {
-            val sb = StringBuilder()
-            try { for (i in 0 until d.pages) store.load(d, i, 2200)?.let { sb.append(Ocr.run(this, it, prefs.useBest)).append("\n") } } catch (e: Throwable) { }
-            d.ocr = sb.toString().trim(); store.update(d)
-            ui.post { dlg.dismiss(); showText(d.ocr) }
+            val sb = StringBuilder(); var failed = false
+            try { for (i in 0 until d.pages) store.load(d, i, 2200)?.let { sb.append(Ocr.run(this, it, prefs.useBest)).append("\n") } } catch (e: Throwable) { failed = true }
+            val t = sb.toString().trim()
+            if (!failed) { d.ocr = t; store.setOcr(d.id, t) }
+            ui.post { dlg.dismiss(); if (failed) toast(L.t("تعذّر التعرف على النص", "Text recognition failed")) else if (t.isBlank()) toast(L.t("لم أجد نصًا في الصفحات", "No text found on the pages")) else showText(t) }
         }
     }
 
@@ -617,10 +627,11 @@ class MainActivity : ComponentActivity() {
             val my = ++gen; est.text = L.t("جاري حساب الحجم...", "Estimating size...")
             thread {
                 val tm = target.text.toString().toDoubleOrNull() ?: 0.0
-                val bytes = try { exportBytes(d, level, tm) } catch (e: Throwable) { emptyList() }
+                var estFailed = false
+                val bytes = try { exportBytes(d, level, tm) } catch (e: Throwable) { estFailed = true; emptyList() }
                 val orig = (0 until d.pages).sumOf { store.pageFile(d.id, it).length() }
                 val now = bytes.sumOf { it.size.toLong() }
-                ui.post { if (my == gen) est.text = if (fmt == 2) "" else L.t("الحجم المتوقع: ${mb(now)} ميجا (الأصلي ${mb(orig)})", "Estimated: ${mb(now)} MB (original ${mb(orig)})") }
+                ui.post { if (my == gen) est.text = if (fmt == 2) "" else if (estFailed) L.t("تعذّر حساب الحجم", "Could not estimate the size") else L.t("الحجم المتوقع: ${mb(now)} ميجا (الأصلي ${mb(orig)})", "Estimated: ${mb(now)} MB (original ${mb(orig)})") }
             }
         }
         target.setOnEditorActionListener { _, _, _ -> estimate(); false }
@@ -643,7 +654,8 @@ class MainActivity : ComponentActivity() {
                         ui.post { prog.dismiss(); shareFiles(files, "image/jpeg") }
                     } else {
                         var t = d.ocr
-                        if (t.isBlank()) { val sb = StringBuilder(); for (i in 0 until d.pages) store.load(d, i, 2200)?.let { sb.append(Ocr.run(c, it, prefs.useBest)).append("\n") }; t = sb.toString().trim(); d.ocr = t; store.update(d) }
+                        if (t.isBlank()) { val sb = StringBuilder(); for (i in 0 until d.pages) store.load(d, i, 2200)?.let { sb.append(Ocr.run(c, it, prefs.useBest)).append("\n") }; t = sb.toString().trim(); d.ocr = t; store.setOcr(d.id, t) }
+                        if (t.isBlank()) { ui.post { prog.dismiss(); toast(L.t("لم أجد نصًا في الصفحات", "No text found on the pages")) }; return@thread }
                         ui.post { prog.dismiss(); if (share) shareFiles(listOf(File(dir, "$safe.txt").also { it.writeText(t) }), "text/plain") else { pendingTxt = t; saveTxt.launch("$safe.txt") } }
                     }
                 } catch (e: Throwable) { ui.post { prog.dismiss(); toast(L.t("فشل التصدير", "Export failed")) } }
@@ -694,7 +706,7 @@ class MainActivity : ComponentActivity() {
         l.addView(Ui.panelRow(c, L.t("مجلد النسخ الاحتياطي", "Backup folder"), folder + L.t("  (اختر مجلدا، مثلا داخل درايف)", "  (pick a folder, e.g. inside Drive)"), {
             afterTree = { u -> prefs.backupUri = u.toString(); relook() }; pickTree.launch(null)
         }))
-        l.addView(Ui.panelRow(c, L.t("نسخ احتياطي الآن", "Back up now"), "", {
+        l.addView(Ui.panelRow(c, L.t("نسخ احتياطي الآن", "Back up now"), L.t("يدوي: انسخ قبل حذف التطبيق", "Manual: back up before uninstalling"), {
             if (prefs.backupUri.isBlank()) toast(L.t("اختر مجلد النسخ الاحتياطي أولا", "Choose a backup folder first"))
             else { toast(L.t("جاري النسخ...", "Backing up...")); thread { val ok = Backup.backupTo(this, store, Uri.parse(prefs.backupUri)); ui.post { toast(if (ok) L.t("تم النسخ الاحتياطي", "Backup done") else L.t("فشل النسخ الاحتياطي", "Backup failed")) } } }
         }))
@@ -735,6 +747,7 @@ class MainActivity : ComponentActivity() {
             ui.post {
                 dlg.dismiss()
                 if (r == null) { toast(L.t("تعذر التحقق من التحديث", "Could not check for updates")); return@post }
+                if (!Updater.newer(r.version, cur) && Updater.incomplete) { toast(L.t("تعذّر إكمال التحقق من التحديث، حاول لاحقًا", "Could not finish checking for updates, try again later")); return@post }
                 if (!Updater.newer(r.version, cur)) { toast(L.t("أنت على آخر إصدار ($cur)", "You are on the latest version ($cur)")); return@post }
                 if (r.sha256.isEmpty()) { toast(L.t("هذا الإصدار بدون بصمة تحقق، لن يتم تثبيته", "This release has no checksum, it will not be installed")); return@post }
                 val body = Ui.col(this)
@@ -763,7 +776,7 @@ class MainActivity : ComponentActivity() {
                 when {
                     f == null -> toast(L.t("فشل التنزيل أو التحقق من البصمة", "Download or checksum check failed"))
                     !Updater.sameSigner(this, f) -> { f.delete(); toast(L.t("توقيع الملف لا يطابق التطبيق، تم الإلغاء", "Signature does not match this app, cancelled")) }
-                    else -> if (!Updater.install(this, f)) toast(L.t("اسمح بالتثبيت من هذا التطبيق ثم أعد المحاولة", "Allow installs from this app, then try again"))
+                    else -> try { if (!Updater.install(this, f)) toast(L.t("اسمح بالتثبيت من هذا التطبيق ثم أعد المحاولة", "Allow installs from this app, then try again")) } catch (e: Exception) { toast(L.t("تعذّر بدء التثبيت", "Could not start the install")) }
                 }
             }
         }

@@ -9,8 +9,8 @@ android {
         applicationId = "com.bplus.scanner"
         minSdk = 24
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.0.12"
+        versionCode = 14
+        versionName = "1.0.13"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     val ks = System.getenv("BPLUS_KEYSTORE")
@@ -37,6 +37,7 @@ android {
 }
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.activity:activity-ktx:1.8.2")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
