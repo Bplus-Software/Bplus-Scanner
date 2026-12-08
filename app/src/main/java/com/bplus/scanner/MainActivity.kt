@@ -135,7 +135,7 @@ class MainActivity : ComponentActivity() {
         fun fill(q: String) {
             list.removeAllViews()
             val docs = all.filter { q.isBlank() || it.name.contains(q, true) || it.ocr.contains(q, true) }
-            if (docs.isEmpty()) list.addView(Ui.tv(c, if (all.isEmpty()) L.t("لا توجد مستندات بعد. اضغط مسح.", "No documents yet. Tap Scan.") else L.t("لا نتائج", "No results"), 15f, Th.muted).apply { setPadding(0, Ui.dp(c, 30), 0, 0); gravity = Gravity.CENTER })
+            if (docs.isEmpty()) list.addView(Ui.tv(c, if (all.isEmpty()) L.t("لا توجد مستندات بعد. اضغط مسح.", "No documents yet. Tap Scan.") else L.t("لا نتائج", "No results"), 15f, Th.muted).apply { setPadding(0, Ui.dp(c, 30), 0, 0); gravity = Gravity.CENTER; textAlignment = View.TEXT_ALIGNMENT_CENTER })
             docs.chunked(2).forEach { pair ->
                 val r = Ui.row(c); r.weightSum = 2f
                 pair.forEach { d -> r.addView(docCard(d), Ui.lp(0, -2, 1f, 4, c)) }
@@ -208,7 +208,7 @@ class MainActivity : ComponentActivity() {
         val pv = PreviewView(c); pv.implementationMode = PreviewView.ImplementationMode.COMPATIBLE; pv.scaleType = PreviewView.ScaleType.FIT_CENTER
         root.addView(pv, FrameLayout.LayoutParams(-1, -1))
         val ov = QuadOverlay(c); root.addView(ov, FrameLayout.LayoutParams(-1, -1))
-        val hintTv = Ui.tv(c, "", 15f, 0xFFFFFFFF.toInt(), true); hintTv.gravity = Gravity.CENTER
+        val hintTv = Ui.tv(c, "", 15f, 0xFFFFFFFF.toInt(), true); hintTv.gravity = Gravity.CENTER; hintTv.textAlignment = View.TEXT_ALIGNMENT_CENTER
         hintTv.background = Ui.bg(0xCC000000.toInt(), 14, c); hintTv.setPadding(Ui.dp(c, 16), Ui.dp(c, 8), Ui.dp(c, 16), Ui.dp(c, 8)); hintTv.visibility = View.GONE
         val hlp = FrameLayout.LayoutParams(-2, -2); hlp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; hlp.topMargin = Ui.dp(c, 70)
         root.addView(hintTv, hlp)
@@ -218,7 +218,7 @@ class MainActivity : ComponentActivity() {
         val modeNames = listOf(L.t("مستند", "Document"), L.t("بطاقة هوية", "ID card"), L.t("كتاب", "Book"), L.t("إيصال", "Receipt"))
         val modeViews = mutableListOf<TextView>()
         modeNames.forEachIndexed { i, n ->
-            val t = Ui.tv(c, n, 14f, if (i == 0) Th.accent else 0xFFBBBBBB.toInt()); t.gravity = Gravity.CENTER; t.setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 8))
+            val t = Ui.tv(c, n, 14f, if (i == 0) Th.accent else 0xFFBBBBBB.toInt()); t.gravity = Gravity.CENTER; t.textAlignment = View.TEXT_ALIGNMENT_CENTER; t.setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 8))
             t.setOnClickListener { modeViews.forEachIndexed { k, v -> v.setTextColor(if (k == i) Th.accent else 0xFFBBBBBB.toInt()) }; s.filter = if (i == 1) 4 else prefs.filter }
             modeViews.add(t); modes.addView(t, Ui.lp(0, -2, 1f, 0, c))
         }

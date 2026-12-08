@@ -47,7 +47,7 @@ object Sheet {
             t.setTextColor(if (i == s) 0xFFFFFFFF.toInt() else Th.text)
         }
         names.forEachIndexed { i, n ->
-            val t = Ui.tv(a, n, 15f, Th.text); t.gravity = Gravity.CENTER
+            val t = Ui.tv(a, n, 15f, Th.text); t.gravity = Gravity.CENTER; t.textAlignment = View.TEXT_ALIGNMENT_CENTER
             t.setPadding(0, Ui.dp(a, 12), 0, Ui.dp(a, 12))
             t.setOnClickListener { paint(i); onSel(i) }
             tvs.add(t); row.addView(t, Ui.lp(0, -2, 1f, 3, a))
@@ -59,7 +59,7 @@ object Sheet {
         Ui.btn(a, s, true, onClick).also { it.textSize = 16f; it.minHeight = Ui.dp(a, 52); it.minimumHeight = Ui.dp(a, 52) }
 
     fun quiet(a: Activity, s: String, color: Int = Th.accent, onClick: () -> Unit): TextView {
-        val t = Ui.tv(a, s, 15f, color); t.gravity = Gravity.CENTER
+        val t = Ui.tv(a, s, 15f, color); t.gravity = Gravity.CENTER; t.textAlignment = View.TEXT_ALIGNMENT_CENTER
         t.setPadding(0, Ui.dp(a, 14), 0, Ui.dp(a, 6)); t.setOnClickListener { onClick() }; return t
     }
 
