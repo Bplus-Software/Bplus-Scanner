@@ -24,7 +24,10 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 object Ocr {
-    private const val BEST_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/main/ara.traineddata"
+    private const val BEST_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/e12c65a915945e4c28e237a9b52bc4a8f39a0cec/ara.traineddata"
+
+    private const val BEST_BYTES = 12603724L
+    private const val BEST_SHA = "ab9d157d8e38ca00e7e39c7d5363a5239e053f5b0dbdb3167dde9d8124335896"
 
     private fun bestDir(ctx: Context) = File(ctx.filesDir, "tess_best")
     private fun fastDir(ctx: Context) = File(ctx.filesDir, "tess_fast")
@@ -61,18 +64,25 @@ object Ocr {
         return try { runWith(ctx, bmp, best) } catch (e: Exception) { if (best) runWith(ctx, bmp, false) else throw e }
     }
 
+    @Synchronized
     fun downloadBest(ctx: Context, progress: (Int) -> Unit): Boolean {
         val dest = File(bestDir(ctx), "tessdata/ara.traineddata"); dest.parentFile?.mkdirs()
         val tmp = File(dest.path + ".part")
         return try {
             val c = URL(BEST_URL).openConnection() as HttpURLConnection
             c.connectTimeout = 15000; c.readTimeout = 30000
-            val total = c.contentLengthLong
-            c.inputStream.use { i -> tmp.outputStream().use { o ->
+            val total = BEST_BYTES
+            val md = MessageDigest.getInstance("SHA-256")
+            try { c.inputStream.use { i -> tmp.outputStream().use { o ->
                 val b = ByteArray(65536); var n = 0L; var r: Int
-                while (i.read(b).also { r = it } > 0) { o.write(b, 0, r); n += r; if (total > 0) progress((n * 100 / total).toInt()) }
-            } }
-            if (tmp.length() < 5_000_000 || (total > 0 && tmp.length() != total)) { tmp.delete(); return false }
+                var shown = -1
+                while (i.read(b).also { r = it } > 0) {
+                    n += r; if (n > total) throw java.io.IOException("model size mismatch")
+                    o.write(b, 0, r); md.update(b, 0, r)
+                    val pct = (n * 100 / total).toInt(); if (pct != shown) { shown = pct; progress(pct) }
+                }
+            } } } finally { c.disconnect() }
+            if (tmp.length() != total || md.digest().joinToString("") { "%02x".format(it) } != BEST_SHA) { tmp.delete(); return false }
             // prove the engine can load it before it counts as installed
             val probeDir = File(ctx.cacheDir, "tessprobe/tessdata"); probeDir.mkdirs()
             tmp.copyTo(File(probeDir, "ara.traineddata"), true)
@@ -89,12 +99,20 @@ object Backup {
     private fun stamp() = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
 
     fun backupTo(ctx: Context, store: Store, tree: Uri): Boolean {
-        val tmp = File(ctx.cacheDir, "backup.zip")
+        val tmp = File(ctx.cacheDir, "backup-" + java.util.UUID.randomUUID() + ".zip")
         var doc: Uri? = null
         return try {
-            ZipOutputStream(tmp.outputStream().buffered()).use { z ->
-                store.root.walkTopDown().filter { it.isFile && it.name != "tmp.jpg" && it.name != "index.tmp" }.forEach { f ->
-                    z.putNextEntry(ZipEntry(f.relativeTo(store.root).path)); f.inputStream().use { it.copyTo(z) }; z.closeEntry()
+            synchronized(store) {
+                val docs = store.list()
+                ZipOutputStream(tmp.outputStream().buffered()).use { z ->
+                    val index = File(store.root, "index.json")
+                    z.putNextEntry(ZipEntry("index.json"))
+                    if (index.isFile) index.inputStream().use { it.copyTo(z) } else z.write("[]".toByteArray())
+                    z.closeEntry()
+                    for (d in docs) for (i in 0 until d.pages) {
+                        val f = store.pageFile(d.id, i)
+                        z.putNextEntry(ZipEntry("${d.id}/p$i.jpg")); f.inputStream().use { it.copyTo(z) }; z.closeEntry()
+                    }
                 }
             }
             val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
@@ -114,7 +132,7 @@ object Backup {
     /** Restores from a backup zip; existing documents with the same id are replaced, others stay.
      *  Everything is unpacked to a temp folder and checked first; the library is only touched for documents that are complete. */
     fun restore(ctx: Context, store: Store, zip: Uri): Int {
-        val work = File(ctx.cacheDir, "restore_tmp"); work.deleteRecursively(); work.mkdirs()
+        val work = File(ctx.cacheDir, "restore-" + java.util.UUID.randomUUID()); work.mkdirs()
         return try {
             val canon = work.canonicalPath + File.separator
             ZipInputStream(ctx.contentResolver.openInputStream(zip)!!.buffered()).use { z ->
@@ -131,22 +149,45 @@ object Backup {
             for (i in 0 until a.length()) {
                 val o = a.getJSONObject(i)
                 val d = Doc(o.getString("id"), o.getString("name"), o.getLong("time"), o.getInt("pages"), o.optString("ocr", ""))
-                if (!d.id.matches(Regex("[A-Za-z0-9_-]+"))) continue
-                if (d.pages <= 0 || (0 until d.pages).any { !File(work, "${d.id}/p$it.jpg").exists() }) continue
+                if (!d.id.matches(Regex("[A-Za-z0-9_-]+"))) return -1
+                if (d.pages <= 0 || (0 until d.pages).any { !File(work, "${d.id}/p$it.jpg").isFile }) return -1
                 ready.add(d)
             }
             synchronized(store) {
                 val merged = store.list()
-                for (d in ready) {
-                    val fresh = File(store.root, ".r_${d.id}"); fresh.deleteRecursively()
-                    File(work, d.id).copyRecursively(fresh, true)
-                    val live = File(store.root, d.id); val old = File(store.root, ".o_${d.id}")
-                    if (live.exists()) { old.deleteRecursively(); if (!live.renameTo(old)) { fresh.deleteRecursively(); continue } }
-                    if (!fresh.renameTo(live)) { if (old.exists()) old.renameTo(live); fresh.deleteRecursively(); continue }
-                    old.deleteRecursively()
-                    merged.removeAll { it.id == d.id }; merged.add(d); n++
+                data class Replaced(val live: File, val previous: File?)
+                val changes = mutableListOf<Replaced>()
+                val ids = HashSet<String>()
+                try {
+                    for (d in ready) {
+                        if (!ids.add(d.id)) throw java.io.IOException("duplicate backup document")
+                        val token = java.util.UUID.randomUUID().toString()
+                        val fresh = File(store.root, ".restore_new_$token")
+                        val live = File(store.root, d.id)
+                        val old = File(store.root, ".restore_old_$token")
+                        try {
+                            check(fresh.mkdir())
+                            for (i in 0 until d.pages) File(work, "${d.id}/p$i.jpg").copyTo(File(fresh, "p$i.jpg"))
+                            val previous = if (live.exists()) {
+                                if (!live.renameTo(old)) throw java.io.IOException("restore could not move previous folder")
+                                old
+                            } else null
+                            changes.add(Replaced(live, previous))
+                            if (!fresh.renameTo(live)) throw java.io.IOException("restore could not move new folder")
+                        } finally { fresh.deleteRecursively() }
+                        merged.removeAll { it.id == d.id }; merged.add(d); n++
+                    }
+                    merged.sortByDescending { it.time }; store.save(merged)
+                } catch (e: Exception) {
+                    var rollbackOk = true
+                    for ((live, previous) in changes.asReversed()) {
+                        if (!live.deleteRecursively()) rollbackOk = false
+                        if (previous != null && !previous.renameTo(live)) rollbackOk = false
+                    }
+                    if (!rollbackOk) throw java.io.IOException("restore rollback failed", e)
+                    throw e
                 }
-                merged.sortByDescending { it.time }; store.save(merged)
+                changes.forEach { it.previous?.deleteRecursively() }
             }
             n
         } catch (e: Exception) { -1 } finally { work.deleteRecursively() }
@@ -162,7 +203,12 @@ object Updater {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 15000; c.readTimeout = 20000
         c.setRequestProperty("Accept", "application/vnd.github+json"); c.setRequestProperty("User-Agent", "BPlusScanner")
-        return c.inputStream.bufferedReader().use { it.readText() }
+        return try {
+            val status = c.responseCode
+            if (status == 404) throw java.io.FileNotFoundException("release not found")
+            if (status !in 200..299) throw java.io.IOException("GitHub HTTP $status")
+            c.inputStream.bufferedReader().use { it.readText() }
+        } finally { c.disconnect() }
     }
 
     fun newer(a: String, b: String): Boolean {

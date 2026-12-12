@@ -24,7 +24,8 @@ object Sheet {
         if (title != null) box.addView(Ui.tv(a, title, 20f, Th.text, true), Ui.lp(-1, -2, 0f, 0, a).also { it.bottomMargin = Ui.dp(a, 10) })
         box.addView(body)
         box.layoutDirection = if (L.ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-        d.setContentView(box)
+        val scroll = ScrollView(a).apply { isFillViewport = true; addView(box) }
+        d.setContentView(scroll)
         d.window?.let { w ->
             w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -44,6 +45,7 @@ object Sheet {
         val row = Ui.row(a); val tvs = ArrayList<TextView>()
         fun paint(s: Int) = tvs.forEachIndexed { i, t ->
             t.background = Ui.bg(if (i == s) Th.accent else Th.bg, 12, a)
+            t.isSelected = i == s
             t.setTextColor(if (i == s) 0xFFFFFFFF.toInt() else Th.text)
         }
         names.forEachIndexed { i, n ->

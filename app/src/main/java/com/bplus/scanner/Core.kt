@@ -75,15 +75,14 @@ class Store(base: File) {
 
     @Synchronized fun list(): MutableList<Doc> {
         var l = readIndex(index)
-        if (l == null && index.exists()) {       // present but unreadable: use the previous copy, else rebuild
+        if (l == null) {       // present but unreadable: use the previous copy, else rebuild
             // previous good copy keeps names and text; folders it does not know about are added back too
             l = readIndex(bak) ?: mutableListOf()
             val known = l.map { it.id }.toSet()
             l.addAll(rebuild().filter { it.id !in known && File(root, it.id).isDirectory })
             l.sortByDescending { it.time }
-            try { save(l) } catch (e: Exception) { }
+            if (l.isNotEmpty()) try { save(l) } catch (e: Exception) { }
         }
-        if (l == null) return mutableListOf()
         return l.filter { File(root, it.id).isDirectory }.toMutableList()
     }
 
@@ -104,24 +103,31 @@ class Store(base: File) {
     }
 
     @Synchronized fun addDoc(name: String, pages: List<Bitmap>): Doc {
-        val id = "d" + System.currentTimeMillis()
+        val l = list()
+        val id = "d" + java.util.UUID.randomUUID()
         try {
             File(root, id).mkdirs()
             pages.forEachIndexed { i, b -> writeJpeg(b, pageFile(id, i)) }
             val d = Doc(id, name, System.currentTimeMillis(), pages.size, "")
-            val l = list(); l.add(0, d); save(l)
+            l.add(0, d); save(l)
             return d
         } catch (e: Throwable) { File(root, id).deleteRecursively(); throw e }
     }
 
     @Synchronized fun appendPages(d: Doc, pages: List<Bitmap>) {
-        val cur = list().firstOrNull { it.id == d.id } ?: d
+        val docs = list()
+        val cur = docs.firstOrNull { it.id == d.id } ?: throw java.io.IOException("document no longer exists")
+        val start = cur.pages
+        val written = mutableListOf<File>()
         try {
-            pages.forEachIndexed { i, b -> writeJpeg(b, pageFile(cur.id, cur.pages + i)) }
-        } catch (e: Throwable) { for (i in pages.indices) pageFile(cur.id, cur.pages + i).delete(); throw e }
-        cur.pages += pages.size; cur.ocr = ""
+            pages.forEachIndexed { i, bmp ->
+                val f = pageFile(cur.id, start + i)
+                if (!f.createNewFile()) throw java.io.IOException("page already exists")
+                written.add(f); writeJpeg(bmp, f)
+            }
+            cur.pages += pages.size; cur.ocr = ""; save(docs)
+        } catch (e: Throwable) { written.forEach { it.delete() }; throw e }
         d.pages = cur.pages; d.ocr = ""
-        update(cur)
     }
 
     @Synchronized fun update(d: Doc) { val l = list(); val i = l.indexOfFirst { it.id == d.id }; if (i >= 0) l[i] = d; save(l) }
@@ -129,25 +135,86 @@ class Store(base: File) {
     /** Changes only the OCR text of one document, so a slow OCR thread cannot overwrite newer page counts or names. */
     @Synchronized fun setOcr(id: String, text: String) { val l = list(); val i = l.indexOfFirst { it.id == id }; if (i >= 0) { l[i].ocr = text; save(l) } }
 
-    @Synchronized fun delete(d: Doc) { File(root, d.id).deleteRecursively(); save(list().filter { it.id != d.id }) }
+    @Synchronized fun delete(d: Doc) {
+        val docs = list()
+        val from = File(root, d.id)
+        val staged = File(root, ".delete_" + java.util.UUID.randomUUID())
+        if (docs.none { it.id == d.id }) return
+        if (!from.renameTo(staged)) throw java.io.IOException("document move failed")
+        try { save(docs.filter { it.id != d.id }) }
+        catch (e: Exception) {
+            if (!staged.renameTo(from)) throw java.io.IOException("delete rollback failed", e)
+            throw e
+        }
+        staged.deleteRecursively()
+    }
 
     @Synchronized fun deletePage(d: Doc, i: Int) {
-        val cur = list().firstOrNull { it.id == d.id } ?: d
-        pageFile(cur.id, i).delete()
-        for (k in i + 1 until cur.pages) pageFile(cur.id, k).renameTo(pageFile(cur.id, k - 1))
-        cur.pages -= 1; cur.ocr = ""; d.pages = cur.pages; d.ocr = ""
-        if (cur.pages == 0) delete(cur) else update(cur)
+        val docs = list()
+        val cur = docs.firstOrNull { it.id == d.id } ?: throw java.io.IOException("document no longer exists")
+        require(i in 0 until cur.pages)
+        if (cur.pages == 1) { delete(cur); d.pages = 0; d.ocr = ""; return }
+        val original = cur.pages
+        val staged = File(File(root, d.id), ".deleted_" + java.util.UUID.randomUUID())
+        move(pageFile(d.id, i), staged)
+        var next = i + 1
+        try {
+            while (next < original) { move(pageFile(d.id, next), pageFile(d.id, next - 1)); next++ }
+            cur.pages--; cur.ocr = ""; save(docs)
+        } catch (e: Exception) {
+            for (k in next - 1 downTo i + 1) move(pageFile(d.id, k - 1), pageFile(d.id, k))
+            move(staged, pageFile(d.id, i)); throw e
+        }
+        staged.delete()
+        d.pages = cur.pages; d.ocr = ""
+    }
+
+    private fun move(from: File, to: File) {
+        if (!from.isFile || to.exists() || !from.renameTo(to)) throw java.io.IOException("page move failed")
     }
 
     @Synchronized fun swapPages(d: Doc, a: Int, b: Int) {
-        if (a < 0 || b < 0 || a >= d.pages || b >= d.pages) return
-        val fa = pageFile(d.id, a); val fb = pageFile(d.id, b); val t = File(root, "${d.id}/tmp.jpg")
-        fa.renameTo(t); fb.renameTo(fa); t.renameTo(fb); d.ocr = ""; update(d)
+        val docs = list()
+        val live = docs.firstOrNull { it.id == d.id } ?: throw java.io.IOException("document no longer exists")
+        if (a !in 0 until live.pages || b !in 0 until live.pages || a == b) return
+        val fa = pageFile(d.id, a); val fb = pageFile(d.id, b); val t = File(fa.parentFile, "tmp.jpg")
+        move(fa, t)
+        try {
+            move(fb, fa)
+            try { move(t, fb) } catch (e: Exception) { move(fa, fb); throw e }
+        } catch (e: Exception) { move(t, fa); throw e }
+        live.ocr = ""
+        try { save(docs) } catch (e: Exception) { move(fb, t); move(fa, fb); move(t, fa); throw e }
+        d.ocr = ""
     }
 
     @Synchronized fun merge(a: Doc, b: Doc) {
-        for (k in 0 until b.pages) pageFile(b.id, k).copyTo(pageFile(a.id, a.pages + k), true)
-        a.pages += b.pages; a.ocr = ""; update(a); delete(b)
+        require(a.id != b.id)
+        val docs = list()
+        val target = docs.firstOrNull { it.id == a.id } ?: throw java.io.IOException("document no longer exists")
+        val source = docs.firstOrNull { it.id == b.id } ?: throw java.io.IOException("document no longer exists")
+        val created = mutableListOf<File>()
+        val from = File(root, source.id)
+        val staged = File(root, ".merge_" + java.util.UUID.randomUUID())
+        var moved = false
+        try {
+            for (k in 0 until source.pages) {
+                val dest = pageFile(target.id, target.pages + k)
+                if (!dest.createNewFile()) throw java.io.IOException("page already exists")
+                created.add(dest)
+                pageFile(source.id, k).inputStream().use { i -> dest.outputStream().use { i.copyTo(it) } }
+            }
+            if (!from.renameTo(staged)) throw java.io.IOException("source folder move failed")
+            moved = true
+            target.pages += source.pages; target.ocr = ""
+            save(docs.filter { it.id != source.id })
+        } catch (e: Exception) {
+            created.forEach { it.delete() }
+            if (moved && !staged.renameTo(from)) throw java.io.IOException("merge rollback failed", e)
+            throw e
+        }
+        staged.deleteRecursively()
+        a.pages = target.pages; a.ocr = ""
     }
 
     fun load(d: Doc, i: Int, maxSide: Int): Bitmap? = Img.decode(pageFile(d.id, i).absolutePath, maxSide)
@@ -181,7 +248,7 @@ object Img {
     fun detectQuad(src: Bitmap): FloatArray? {
         // halve step by step so the reduction averages pixels instead of skipping them
         var cur = src
-        while (maxOf(cur.width, cur.height) >= 960) cur = Bitmap.createScaledBitmap(cur, cur.width / 2, cur.height / 2, true)
+        while (maxOf(cur.width, cur.height) >= 960) cur = Bitmap.createScaledBitmap(cur, (cur.width / 2).coerceAtLeast(1), (cur.height / 2).coerceAtLeast(1), true)
         val sc = 480f / maxOf(cur.width, cur.height)
         val b = if (sc < 1f) Bitmap.createScaledBitmap(cur, (cur.width * sc).toInt().coerceAtLeast(16), (cur.height * sc).toInt().coerceAtLeast(16), true) else cur
         val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
@@ -199,7 +266,7 @@ object Img {
         w = w.coerceAtLeast(32); h = h.coerceAtLeast(32)
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val mat = Matrix()
-        mat.setPolyToPoly(p, 0, floatArrayOf(0f, 0f, w.toFloat(), 0f, w.toFloat(), h.toFloat(), 0f, h.toFloat()), 0, 4)
+        require(mat.setPolyToPoly(p, 0, floatArrayOf(0f, 0f, w.toFloat(), 0f, w.toFloat(), h.toFloat(), 0f, h.toFloat()), 0, 4)) { "Invalid page corners" }
         Canvas(out).drawBitmap(src, mat, Paint(Paint.FILTER_BITMAP_FLAG))
         return out
     }
@@ -285,7 +352,7 @@ object Img {
         return out
     }
 
-    fun jpeg(b: Bitmap, q: Int): ByteArray { val o = ByteArrayOutputStream(); b.compress(Bitmap.CompressFormat.JPEG, q, o); return o.toByteArray() }
+    fun jpeg(b: Bitmap, q: Int): ByteArray { val o = ByteArrayOutputStream(); if (!b.compress(Bitmap.CompressFormat.JPEG, q, o)) throw java.io.IOException("jpeg encoding failed"); return o.toByteArray() }
 }
 
 /** Compression levels: 0 small, 1 balanced, 2 original quality. */
@@ -295,14 +362,18 @@ object Export {
 
     fun levelBytes(b: Bitmap, level: Int): ByteArray = Img.jpeg(Img.fit(b, sides[level]), quals[level])
 
-    /** Finds the strongest quality/size that fits under target bytes in total (best effort). */
-    fun targetBytes(pages: List<Bitmap>, target: Long): List<ByteArray> {
-        var side = 2000; var q = 80
-        while (true) {
-            val out = pages.map { Img.jpeg(Img.fit(it, side), q) }
-            if (out.sumOf { it.size.toLong() } <= target || (q <= 30 && side <= 600)) return out
-            if (q > 45) q -= 10 else { side = (side * 0.8).toInt(); q = 55 }
+    /** Bounded best effort. Report an unmet target rather than shrinking indefinitely. */
+    internal fun compressionSteps(): List<Pair<Int, Int>> =
+        listOf(2000, 1600, 1280, 1024, 819, 655, 600).flatMapIndexed { i, side ->
+            (if (i == 0) listOf(80, 70, 60, 50) else listOf(55, 45, 35, 30)).map { side to it }
         }
+
+    fun targetBytes(encode: (side: Int, quality: Int) -> List<ByteArray>, target: Long): List<ByteArray> {
+        for ((side, q) in compressionSteps()) {
+            val out = encode(side, q)
+            if (out.sumOf { it.size.toLong() } <= target || (side == 600 && q == 30)) return out
+        }
+        error("compression ladder has no final step")
     }
 
     fun dims(j: ByteArray): IntArray {
@@ -322,6 +393,7 @@ object Export {
         obj(2) { w("<< /Type /Pages /Count $n /Kids [" + (0 until n).joinToString(" ") { "${5 + 3 * it} 0 R" } + "] >>\n") }
         jpegs.forEachIndexed { i, j ->
             val d = dimsFn(j)
+            require(d.size >= 2 && d[0] > 0 && d[1] > 0) { "Invalid PDF page image" }
             val iw = d[0].toFloat(); val ih = d[1].toFloat()
             val pw: Float; val ph: Float; val dw: Float; val dh: Float
             if (pageSize == 0) {
